@@ -9,7 +9,7 @@ private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A,
 private val PACKAGE_NAME = Regex("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")
 
 /** 透過網路 ADB 抓畫面、列出和開啟 App。電視要開啟網路偵錯。方法會阻塞。 */
-class AdbScreen(host: String, keyDir: File, port: Int = 5555) : AutoCloseable {
+class AdbScreen(host: String, keyDir: File, port: Int = 5555) : AutoCloseable, ApkSource {
     private val dadb: Dadb
 
     init {
@@ -39,6 +39,21 @@ class AdbScreen(host: String, keyDir: File, port: Int = 5555) : AutoCloseable {
     /** 電視畫面的 H.264 即時串流。實測約 0.5 秒開始有畫面，比 PNG 截圖（約 4.6 秒）快很多。 */
     fun openStream(width: Int, height: Int, bitRate: Int): AdbStream = guard {
         dadb.open("exec:screenrecord --output-format=h264 --size ${width}x$height --bit-rate $bitRate --time-limit 180 -")
+    }
+
+    override fun apkPaths(packageName: String): List<String> {
+        if (!PACKAGE_NAME.matches(packageName)) throw TvException("App 套件名稱格式錯誤")
+        return shell("pm path $packageName").lines()
+            .mapNotNull { line -> line.trim().takeIf { it.startsWith("package:") }?.removePrefix("package:") }
+    }
+
+    override fun apkEntry(apk: String, entry: String, limit: Int): ByteArray = guard {
+        // 檔名放進單引號，電視的 shell 才不會解讀裡面的字元
+        fun quote(value: String) = "'" + value.replace("'", "'\\''") + "'"
+        dadb.open("exec:unzip -p ${quote(apk)} ${quote(entry)}").use { stream ->
+            if (stream.source.request(limit + 1L)) throw TvException("安裝檔內容過大，略過")
+            stream.source.readByteArray()
+        }
     }
 
     fun packages(): List<String> = shell("pm list packages -3").lines()

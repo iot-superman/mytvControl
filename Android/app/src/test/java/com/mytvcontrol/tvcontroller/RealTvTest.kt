@@ -58,6 +58,33 @@ class RealTvTest {
         }
     }
 
+    @Test fun appIconsFromRealTv() {
+        val keys = File(home, ".android")
+        assumeTrue(host.isNotEmpty() && File(keys, "adbkey").exists() && File(keys, "adbkey.pub").exists())
+        val cache = java.nio.file.Files.createTempDirectory("tvicons").toFile()
+        try {
+            AdbScreen(host, keys).use { adb ->
+                val loader = AppIconLoader(adb, cache)
+                val started = System.currentTimeMillis()
+                var withIcon = 0
+                val packages = adb.packages()
+                for (name in packages) {
+                    try {
+                        val info = loader.load(name)
+                        if (info.image.isNotEmpty()) withIcon++
+                        println("REAL app: ${if (info.image.isEmpty()) "無圖" else "有圖 ${info.image.size / 1024}KB"} | ${info.label} | $name")
+                    } catch (e: TvException) {
+                        println("REAL app: 失敗 | $name | ${e.message}")
+                    }
+                }
+                println("REAL app: $withIcon/${packages.size} 有圖示, ${(System.currentTimeMillis() - started) / 1000} 秒")
+                assertTrue(withIcon >= packages.size - 1)
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test fun identitySurvivesReload() {
         val file = File.createTempFile("identity", ".p12").apply { delete() }
         try {

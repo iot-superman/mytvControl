@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
@@ -34,6 +35,8 @@ val LIVE_INTERVALS = listOf(REALTIME, 0.5f, 1f, 1.5f, 2f, 3f, 5f, 10f, 15f, 30f,
 private const val FALLBACK_INTERVAL = 1.5f
 
 /** 剛剛按的鍵有沒有送出去，用來讓按鈕本身顯示結果。 */
+class AppEntry(val label: String, val icon: ImageBitmap?)
+
 data class KeyFeedback(val key: String, val ok: Boolean, val id: Long)
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -83,6 +86,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var screenVerified by mutableStateOf(false)
         private set
     val apps = mutableStateListOf<String>()
+    /** 套件名稱 -> 顯示名稱和圖示；清單先出現，這裡逐一補上 */
+    val appEntries = mutableStateMapOf<String, AppEntry>()
+    var iconsPending by mutableStateOf(0)
+        private set
+    private var iconJob: Job? = null
+    private val iconThread = Dispatchers.IO.limitedParallelism(1) // 另開 ADB 連線，不卡住畫面
     var loadingApps by mutableStateOf(false)
         private set
 
@@ -182,9 +191,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         link = Link.Disconnected
         screen = null
         screenVerified = false
-        apps.clear()
+        clearApps()
         closeAdb()
         message = ""
+    }
+
+    private fun clearApps() {
+        iconJob?.cancel()
+        apps.clear()
+        appEntries.clear()
     }
 
     fun sendKey(name: String) {
@@ -351,12 +366,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val list = withAdb { it.packages() }
                 apps.clear()
                 apps.addAll(list)
+                loadIcons(list)
             } catch (e: Exception) {
                 say(e.message ?: "讀不到 App 清單")
             } finally {
                 loadingApps = false
             }
         }
+    }
+
+    private fun loadIcons(packages: List<String>) {
+        iconJob?.cancel()
+        val target = cleanHost() ?: return
+        val app = getApplication<Application>()
+        iconsPending = packages.size
+        iconJob = viewModelScope.launch {
+            var connection: AdbScreen? = null
+            try {
+                for (name in packages) {
+                    val entry = withContext(iconThread) {
+                        // 偶爾會有一次讀取失敗，重新連線再試一次
+                        repeat(2) {
+                            try {
+                                val adbForIcons = connection ?: AdbScreen(target, adbKeyDir).also { connection = it }
+                                val info = AppIconLoader(adbForIcons, File(app.cacheDir, "icons")).load(name)
+                                return@withContext AppEntry(info.label, decodeIcon(info.image))
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                connection?.close()
+                                connection = null
+                            }
+                        }
+                        null
+                    }
+                    if (entry != null) appEntries[name] = entry
+                    iconsPending--
+                }
+            } finally {
+                iconsPending = 0
+                connection?.let { c -> kotlin.concurrent.thread { c.close() } }
+            }
+        }
+    }
+
+    private fun decodeIcon(data: ByteArray): ImageBitmap? {
+        if (data.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        var sample = 1 // 圖示顯示得很小，大圖先縮小省記憶體
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 144) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        return BitmapFactory.decodeByteArray(data, 0, data.size, options)?.asImageBitmap()
     }
 
     /** 套件名稱優先用 ADB 開啟（比較可靠）；沒有 ADB 或是網址時用遙控協定。 */
@@ -562,6 +622,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         screen = null
         screenVerified = false
         screenMessage = ""
+        clearApps() // 換了電視，清單和圖示都不能沿用
         cancelPairing()
         closeAdb()
     }

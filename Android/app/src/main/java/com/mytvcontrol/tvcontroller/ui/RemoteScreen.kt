@@ -34,6 +34,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mytvcontrol.tvcontroller.AppViewModel
+import androidx.compose.ui.text.style.TextOverflow
+import com.mytvcontrol.tvcontroller.AppEntry
 import com.mytvcontrol.tvcontroller.LIVE_INTERVALS
 import com.mytvcontrol.tvcontroller.REALTIME
 import com.mytvcontrol.tvcontroller.Link
@@ -268,19 +270,50 @@ private fun AppsButton(model: AppViewModel, ready: Boolean) {
 fun AppPicker(model: AppViewModel, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("選擇 App") },
+        title = {
+            Column {
+                Text("選擇 App")
+                if (model.iconsPending > 0) {
+                    Text("圖示讀取中，還有 ${model.iconsPending} 個…", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
         text = {
             when {
                 model.loadingApps -> Text("讀取中…")
                 model.apps.isEmpty() -> Text("讀不到清單。需要電視開啟網路偵錯。")
-                else -> LazyColumn {
-                    items(model.apps) { name ->
-                        Text(name, Modifier.fillMaxWidth().clickable { onPick(name) }.padding(vertical = 12.dp))
-                    }
+                else -> LazyColumn(Modifier.heightIn(max = 460.dp)) {
+                    items(model.apps, key = { it }) { name -> AppRow(name, model.appEntries[name]) { onPick(name) } }
                 }
             }
         },
         confirmButton = { TextButton(onClick = { model.loadApps() }) { Text("重新讀取") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("關閉") } },
     )
+}
+
+@Composable
+private fun AppRow(packageName: String, entry: AppEntry?, onClick: () -> Unit) {
+    val title = entry?.label?.ifBlank { null } ?: packageName
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        val shape = RoundedCornerShape(10.dp)
+        val icon = entry?.icon
+        if (icon != null) {
+            // 有些 App 只有橫幅圖，用 Fit 才不會被裁掉
+            Image(icon, contentDescription = null, contentScale = ContentScale.Fit,
+                modifier = Modifier.size(48.dp).clip(shape))
+        } else {
+            Box(Modifier.size(48.dp).clip(shape).background(Color(0xFF3A4452)), contentAlignment = Alignment.Center) {
+                Text(title.substringAfterLast('.').take(1).uppercase(), color = Color.White, fontSize = 20.sp)
+            }
+        }
+        Column(Modifier.padding(start = 12.dp)) {
+            Text(title, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (title != packageName) {
+                Text(packageName, style = MaterialTheme.typography.bodySmall, color = Color.Gray,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
 }
