@@ -2,3 +2,5 @@ zeroconf>=0.140
 androidtvremote2>=0.3
 aiohttp>=3.11,<4
 pillow>=11
+# cryptography 49 起沒有 Intel Mac 預編檔，自行編譯的版本打包後會載入失敗
+cryptography<49; sys_platform == "darwin" and platform_machine == "x86_64"
