@@ -259,7 +259,7 @@ def local_password(path: Path = PASSWORD_FILE) -> tuple[str, bool]:
 
 def find_tv() -> str:
     print("搜尋電視中…")
-    found = [d for d in discover(print) if d.is_tv and "remote" in d.services]
+    found = [d for d in discover(print) if d.is_tv and d.can_remote]
     saved = HOST_FILE.read_text(encoding="utf-8").strip() if HOST_FILE.exists() else ""
     if found:
         host = next((d.ip for d in found if d.ip == saved), found[0].ip)

@@ -696,6 +696,8 @@ class MainWindow(QMainWindow):
             self._fill(device.ip, device)
         elif not (device.ip == saved_ip and device.adb_port is None):
             self._fill(device.address, device)
+        if not device.supported:
+            self.log("⚠ 這台沒有 Android TV 遙控服務也沒有 ADB（例如三星、LG 的系統），本程式無法控制")
         self._warn_no_adb(device)
 
     def _fill(self, address: str, device):

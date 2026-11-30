@@ -417,6 +417,69 @@ def test_discover_merge():
     assert discover.merge([], []) == []
 
 
+# 模擬各品牌和容易誤判的裝置（廣播內容是照 mDNS 格式編的，不是實機錄下來的）
+def _cast(name, model, ca=None):
+    props = {"fn": name, "md": model}
+    if ca is not None:
+        props["ca"] = str(ca)
+    return ("cast", 8009, model, props)
+
+
+def _remote(name="TV"):
+    return ("remote", 6466, name, {})
+
+
+VIDEO, AUDIO_ONLY = 463365, 199172
+SIMULATED = [  # (說明, 是電視, 控制得了, mDNS 紀錄, 開著的埠)
+    ("小米", True, True, [_cast("TV", "MiTV-MOOQ1", VIDEO), _remote()], [5555]),
+    ("Sony", True, True, [_cast("客廳", "BRAVIA 4K VH2", VIDEO), _remote("BRAVIA")], []),
+    ("TCL", True, True, [_cast("TCL", "Smart TV Pro", VIDEO), _remote("Smart TV Pro")], []),
+    ("Sharp 只有遙控服務", True, True, [_remote("AQUOS-4K")], []),
+    ("名字叫喇叭的電視", True, True, [_cast("喇叭旁邊", "X1", VIDEO), _remote("喇叭旁邊")], []),
+    ("只掃到 6466", True, True, [], [6466]),
+    ("只有 ADB 的盒子", True, True, [], [5555]),
+    ("非 Android 的投放電視", True, False, [_cast("書房電視", "SmartCast TV", 4101)], []),
+    ("沒有 ca 欄位、名稱含 TV", True, False, [_cast("Bedroom TV", "ABC-100")], []),
+    ("音箱", False, False, [_cast("廚房", "Google Nest Mini", AUDIO_ONLY)], []),
+    ("名稱含 TV 的音箱", False, False, [_cast("TV 旁的喇叭", "Google Nest Mini", AUDIO_ONLY)], []),
+    ("Sony 音箱", False, False, [_cast("SONY SRS", "SRS-RA3000", AUDIO_ONLY)], []),
+    ("TV Soundbar 沒有 ca", False, False, [_cast("Sound", "TV Soundbar S1")], []),
+    ("Cast 群組", False, False, [_cast("全家", "Google Cast Group", AUDIO_ONLY)], []),
+    ("手機無線偵錯", False, True, [("adb-wireless", 37099, "adb-ABC123", {})], []),
+    ("名稱裡剛好有 tv 兩字母", False, False, [_cast("ActiveView", "Gadget", None)], []),
+]
+
+
+def _simulate(index, mdns, ports):
+    ip = f"192.0.2.{100 + index}"
+    return ([(kind, ip, instance, port, props) for kind, port, instance, props in mdns],
+            [(ip, port) for port in ports])
+
+
+def test_discover_simulated_brands():
+    wrong = []
+    for index, (title, is_tv, supported, mdns, ports) in enumerate(SIMULATED):
+        device = discover.merge(*_simulate(index, mdns, ports))[0]
+        if device.is_tv != is_tv or (is_tv and device.supported != supported):
+            wrong.append((title, device.score, device.reasons))
+    assert not wrong, wrong
+
+
+def test_discover_ranking_prefers_controllable():
+    mdns, ports = [], []
+    for index, (_title, _tv, _ok, records, opened) in enumerate(SIMULATED):
+        found, scanned = _simulate(index, records, opened)
+        mdns += found
+        ports += scanned
+    ranked = [d for d in discover.merge(mdns, ports) if d.is_tv]
+    flags = [d.supported for d in ranked]
+    assert flags == sorted(flags, reverse=True), "控制得了的要排前面"
+    assert ranked[0].can_remote and ranked[0].confidence == "很像電視"
+    scores = [d.score for d in ranked if d.supported]
+    assert scores == sorted(scores, reverse=True)
+    assert "無法控制" in ranked[-1].label and "可能是電視" not in ranked[-1].label
+
+
 def scan_with(w, devices, during=None):
     gate = threading.Event()
 
