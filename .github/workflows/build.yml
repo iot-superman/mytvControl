@@ -1,0 +1,119 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: mac-arm64 }
+          - { os: macos-15-intel, name: mac-intel }
+          - { os: windows-latest, name: windows-x64 }
+    env:
+      PYTHONUTF8: "1"
+      APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.0.0' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Self test
+        run: python selftest.py
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: bash build_To_Mac.sh
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: call build_To_Win.bat
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mytv-${{ matrix.name }}
+          path: release/*.zip
+          if-no-files-found: error
+
+  android:
+    name: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: Android
+    env:
+      APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.0.0' }}
+      KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Unit tests and lint
+        run: ./gradlew testDebugUnitTest lintDebug --console=plain
+      # 有設定簽章 secrets 就建正式版，沒有就建 debug 版（可安裝，但新版不能直接覆蓋舊版）
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p ../release
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks" ./gradlew assembleRelease --console=plain
+            cp app/build/outputs/apk/release/app-release.apk ../release/tv-controller-android.apk
+          else
+            ./gradlew assembleDebug --console=plain
+            cp app/build/outputs/apk/debug/app-debug.apk ../release/tv-controller-android-debug.apk
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mytv-android
+          path: release/*.apk
+          if-no-files-found: error
+
+  # 推送 v 開頭的標籤（例如 v1.0.0）才發佈到 Releases 給人下載
+  release:
+    needs: [build, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          pattern: mytv-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd release && sha256sum *.zip *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" release/*.zip release/*.apk release/SHA256SUMS.txt
+          --verify-tag --title "$GITHUB_REF_NAME"
+          --notes-file packaging/RELEASE_NOTES.md

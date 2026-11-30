@@ -1,0 +1,49 @@
+:root { color-scheme: dark; --bg: #111418; --card: #1c2128; --btn: #2a313b; --text: #e8eaed; --muted: #9aa4b2; --accent: #ff6700; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 -apple-system, "Noto Sans TC", sans-serif;
+  padding: env(safe-area-inset-top) 12px calc(env(safe-area-inset-bottom) + 16px); }
+main, #login { max-width: 420px; margin: 0 auto; }
+#login { display: flex; flex-direction: column; gap: 12px; padding-top: 18vh; }
+header, .row { display: flex; align-items: center; gap: 8px; }
+header { justify-content: space-between; padding: 10px 0; position: sticky; top: 0; background: var(--bg); z-index: 1; }
+h1 { text-align: center; margin: 0 0 8px; }
+.password-row { display: flex; gap: 8px; }
+.password-row input { flex: 1; min-width: 0; }
+#login .password-row button { background: var(--btn); color: var(--text); white-space: nowrap; }
+h2 { font-size: 18px; margin: 0; flex: 1; }
+section { margin-bottom: 18px; }
+/* 16px 以上的輸入框，iPhone 點選時才不會自動放大頁面 */
+input, textarea { width: 100%; padding: 10px; font: inherit; color: var(--text); background: var(--card); border: 1px solid #39424e; border-radius: 10px; }
+input[type="checkbox"] { width: auto; }
+button { font: inherit; color: var(--text); background: var(--btn); border: 0; border-radius: 12px; min-height: 48px; padding: 8px 14px;
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; cursor: pointer; }
+button:active { background: var(--accent); }
+button:disabled { opacity: .35; cursor: default; }
+.primary, #login button { background: var(--accent); color: #fff; }
+.danger { background: #a32d2d; }
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.grid.two { grid-template-columns: repeat(2, 1fr); }
+.dpad { display: grid; grid-template: repeat(3, 76px) / repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+.dpad button { font-size: 22px; }
+.up { grid-area: 1 / 2; } .left { grid-area: 2 / 1; } .ok { grid-area: 2 / 2; background: #3a4452; } .right { grid-area: 2 / 3; } .down { grid-area: 3 / 2; }
+.row input { flex: 1; min-width: 0; }
+.row button { white-space: nowrap; }
+.macro { display: flex; gap: 8px; margin-top: 8px; }
+.macro .run { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; }
+.macro.running .run { outline: 2px solid var(--accent); opacity: 1; }
+.macro small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#shot { display: block; width: 100%; border-radius: 12px; background: #000; margin-bottom: 8px; }
+#shotHint { margin: 0 0 8px; padding: 28px 12px; text-align: center; color: var(--muted); background: #000; border-radius: 12px; }
+#screenBox label { white-space: nowrap; }
+#shotTime { margin-left: auto; color: var(--muted); }
+#log { color: var(--muted); font-size: 13px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; }
+.error { color: #ff8a80; margin: 4px 0; min-height: 1em; }
+dialog { width: min(420px, calc(100% - 24px)); max-height: 92vh; border: 0; border-radius: 16px; background: var(--card); color: var(--text); padding: 16px; }
+dialog::backdrop { background: rgba(0, 0, 0, .65); }
+dialog select { width: 100%; padding: 10px; margin-top: 4px; font: inherit; color: var(--text); background: var(--bg); border: 1px solid #39424e; border-radius: 10px; }
+dialog input, dialog textarea { background: var(--bg); margin-top: 4px; }
+dialog label { display: block; margin-top: 10px; flex: 1; font-size: 14px; color: var(--muted); }
+dialog .row:last-child button { flex: 1; margin-top: 8px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chips button { min-height: 38px; padding: 4px 10px; font-size: 14px; }

@@ -1,0 +1,3 @@
+# 一次裝好兩個版本（selftest.py 需要全部）
+-r desktop/requirements.txt
+-r phone/requirements.txt

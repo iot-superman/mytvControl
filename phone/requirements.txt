@@ -1,0 +1,4 @@
+zeroconf>=0.140
+androidtvremote2>=0.3
+aiohttp>=3.11,<4
+pillow>=11

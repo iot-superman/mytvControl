@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+*.pem
+macros.json
+build/
+dist/
+release/
+.venv-build/
+.gradle/
+.kotlin/
+local.properties
+*.jks
+*.keystore

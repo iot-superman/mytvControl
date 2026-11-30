@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="電視遙控">
+<meta name="theme-color" content="#111418">
+<title>電視遙控</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<form id="login">
+  <h1>電視遙控</h1>
+  <div class="password-row">
+    <input id="password" type="password" placeholder="手機密碼" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+    <button id="togglePassword" type="button" aria-controls="password" aria-pressed="false">👁 顯示</button>
+  </div>
+  <label><input id="remember" type="checkbox"> 在這支手機記住密碼</label>
+  <button type="submit">登入</button>
+  <p id="loginError" class="error"></p>
+</form>
+
+<main id="app" hidden>
+  <header>
+    <span id="status">連線中…</span>
+    <button id="logout" type="button">登出</button>
+  </header>
+
+  <section id="screenBox">
+    <img id="shot" alt="電視畫面" hidden>
+    <p id="shotHint">按「抓畫面」查看電視目前的畫面</p>
+    <div class="row">
+      <button id="grab" type="button">📷 抓畫面</button>
+      <label><input id="live" type="checkbox"> 自動更新</label>
+      <small id="shotTime"></small>
+    </div>
+  </section>
+
+  <section id="remote">
+    <div class="grid two">
+      <button data-key="power">⏻ 電源</button><button data-key="wake">☀ 喚醒</button>
+    </div>
+    <div class="dpad">
+      <button class="up" data-key="up">▲</button>
+      <button class="left" data-key="left">◀</button>
+      <button class="ok" data-key="enter">OK</button>
+      <button class="right" data-key="right">▶</button>
+      <button class="down" data-key="down">▼</button>
+    </div>
+    <div class="grid">
+      <button data-key="back">↩ 返回</button><button data-key="home">⌂ 首頁</button><button data-key="menu">☰ 選單</button>
+      <button data-key="voldown">音量 −</button><button data-key="mute">靜音</button><button data-key="volup">音量 +</button>
+      <button data-key="rewind">⏪</button><button data-key="play">⏯</button><button data-key="forward">⏩</button>
+      <button data-key="chdown">頻道 −</button><button data-key="del">⌫ 刪除</button><button data-key="chup">頻道 +</button>
+    </div>
+    <form id="textForm" class="row">
+      <input id="text" placeholder="輸入文字到電視" maxlength="200">
+      <button type="submit">送出</button>
+    </form>
+  </section>
+
+  <section>
+    <div class="row">
+      <h2>巨集</h2>
+      <button id="stop" type="button" class="danger" disabled>■ 停止</button>
+    </div>
+    <div id="macros"></div>
+  </section>
+
+  <section><div id="log"></div></section>
+</main>
+
+<dialog id="editor">
+  <form method="dialog" id="editForm">
+    <h2 id="editTitle">編輯巨集</h2>
+    <label>名稱<input id="mName" maxlength="30"></label>
+    <label>按鍵順序<textarea id="mSteps" rows="3" maxlength="1000" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="open:com.example.tv wait:8 down*2 enter"></textarea></label>
+    <div class="chips" id="chips"></div>
+    <label>插入「開啟 App」<select id="openApp"><option value="">＋ 選擇要開啟的 App…</option></select></label>
+    <label>App 套件名稱或網址（選填）<input id="mApp" maxlength="300" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <div class="row">
+      <label>重複次數<input id="mRepeat" type="number" min="1" max="99" inputmode="numeric"></label>
+      <label>按鍵間隔（秒）<input id="mGap" type="number" min="0.1" max="30" step="0.1" inputmode="decimal"></label>
+    </div>
+    <p id="editError" class="error"></p>
+    <div class="row">
+      <button type="button" id="cancelEdit">取消</button>
+      <button type="submit" class="primary">儲存</button>
+    </div>
+  </form>
+</dialog>
+<script src="app.js"></script>
+</body>
+</html>

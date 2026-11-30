@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.TvController" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+    <color name="background">#111418</color>
+    <color name="icon_background">#FF6700</color>
+</resources>

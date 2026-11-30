@@ -1,0 +1,17 @@
+# Render Blueprint：只部署 phone/web/ 資料夾裡的中繼伺服器與手機網頁
+services:
+  - type: web
+    name: mytv-remote
+    runtime: python
+    plan: free
+    rootDir: phone/web
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.7"
+      - key: APP_PASSWORD   # 手機登入用，由 Render 自動產生
+        generateValue: true
+      - key: AGENT_TOKEN    # 家中 Mac 代理程式用，由 Render 自動產生
+        generateValue: true
