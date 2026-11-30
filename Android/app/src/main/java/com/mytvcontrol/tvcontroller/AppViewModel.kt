@@ -28,7 +28,13 @@ enum class Pairing { Idle, Working, WaitingCode, Done }
 private val HOST_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9.\\-]*")
 private const val MAX_PENDING_KEYS = 3
 const val WIZARD_PAIR_STEP = 2
-private const val LIVE_PAUSE_MS = 1_500L
+/** 自動更新方式：REALTIME 是即時影像；其他是定時截圖，上一張收到後再等幾秒 */
+const val REALTIME = 0f
+val LIVE_INTERVALS = listOf(REALTIME, 0.5f, 1f, 1.5f, 2f, 3f, 5f, 10f, 15f, 30f, 60f)
+private const val FALLBACK_INTERVAL = 1.5f
+
+/** 剛剛按的鍵有沒有送出去，用來讓按鈕本身顯示結果。 */
+data class KeyFeedback(val key: String, val ok: Boolean, val id: Long)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -62,6 +68,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var grabbing by mutableStateOf(false)
         private set
     var live by mutableStateOf(false)
+        private set
+    private var foregroundState by mutableStateOf(true)
+    /** 為真時畫面由 LiveVideo 播放即時串流 */
+    val streaming get() = live && liveInterval == REALTIME && link == Link.Connected && foregroundState
+    var feedback by mutableStateOf<KeyFeedback?>(null)
+        private set
+    private var feedbackJob: Job? = null
+    private var refreshRequested = false
+    val adbKeyDir get() = File(getApplication<Application>().filesDir, "adb")
+    var liveInterval by mutableStateOf(
+        prefs.getFloat("interval_mode", REALTIME).takeIf { it in LIVE_INTERVALS } ?: REALTIME)
         private set
     var screenVerified by mutableStateOf(false)
         private set
@@ -130,7 +147,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 link = Link.Connected
                 prefs.edit().putString("host", target).apply()
                 say("已連線")
-                grab()
+                // 沒有手動關掉的話，連上就開始自動更新畫面
+                if (prefs.getBoolean("live", true)) setLiveEnabled(true) else grab()
             } catch (e: CancellationException) {
                 created?.close()
                 throw e
@@ -177,12 +195,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 withContext(keyThread) { client.key(name) }
+                showFeedback(name, true)
+                refreshSoon()
             } catch (e: TvException) {
+                showFeedback(name, false)
                 say(e.message.orEmpty())
             } finally {
                 pendingKeys--
             }
         }
+    }
+
+    private fun showFeedback(key: String, ok: Boolean) {
+        feedbackJob?.cancel()
+        feedback = KeyFeedback(key, ok, System.nanoTime())
+        feedbackJob = viewModelScope.launch {
+            delay(700)
+            feedback = null
+        }
+    }
+
+    /** 定時截圖模式：按鍵後提早抓下一張（即時模式本來就會跟著畫面更新）。 */
+    private fun refreshSoon() {
+        if (streaming || !screenVerified) return
+        if (live) refreshRequested = true
+        else viewModelScope.launch { delay(500); grabOnce() }
+    }
+
+    fun streamStarted() {
+        screenVerified = true
+        screenMessage = ""
+    }
+
+    fun streamFailed(reason: String) {
+        if (!streaming) return
+        // 只在這次改用定時截圖，不改使用者存的偏好
+        liveInterval = FALLBACK_INTERVAL
+        addLog("即時畫面無法使用，改用定時截圖：$reason")
+        restartLive()
     }
 
     fun sendText(value: String, onSent: () -> Unit) {
@@ -251,21 +301,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { grabOnce() }
     }
 
-    fun setLiveEnabled(enabled: Boolean) {
+    /** direction: -1 縮短間隔，+1 拉長間隔 */
+    fun stepInterval(direction: Int) {
+        val index = (LIVE_INTERVALS.indexOf(liveInterval) + direction).coerceIn(0, LIVE_INTERVALS.lastIndex)
+        liveInterval = LIVE_INTERVALS[index]
+        prefs.edit().putFloat("interval_mode", liveInterval).apply()
+        restartLive()
+    }
+
+    /** 使用者親手切換才記住；程式因失敗自動關閉時不改偏好。 */
+    fun userSetLive(enabled: Boolean) {
+        prefs.edit().putBoolean("live", enabled).apply()
+        setLiveEnabled(enabled)
+    }
+
+    private fun setLiveEnabled(enabled: Boolean) {
         live = enabled
         restartLive()
     }
 
     private fun restartLive() {
         liveJob?.cancel()
-        if (!live || !foreground) return
+        refreshRequested = false
+        if (!live || !foreground || liveInterval == REALTIME) return
         liveJob = viewModelScope.launch {
             while (isActive && live) {
+                refreshRequested = false // 這張開始抓之後才按的鍵，要再補抓一張
                 if (!grabOnce()) {
                     live = false // 失敗就停下來，不要一直重試
                     break
                 }
-                delay(LIVE_PAUSE_MS)
+                // 分小段等待，等待途中改秒數也會立刻套用
+                var waited = 0L
+                while (waited < (liveInterval * 1000).toLong()) {
+                    // 剛按過鍵：最多再等 0.3 秒讓電視更新畫面，就抓下一張
+                    if (refreshRequested && waited >= 300) break
+                    delay(100)
+                    waited += 100
+                }
             }
         }
     }
@@ -496,12 +569,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- 前景／背景 ----------
     fun onForeground() {
         foreground = true
+        foregroundState = true
         if (wantConnection && link == Link.Disconnected && !showWizard) connect()
         restartLive()
     }
 
     fun onBackground() {
         foreground = false
+        foregroundState = false
         liveJob?.cancel()
         stopMacro() // 看不到也停不了的時候，不讓巨集繼續跑
     }

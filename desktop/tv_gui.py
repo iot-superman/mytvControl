@@ -238,6 +238,9 @@ class MainWindow(QMainWindow):
         self.auto = QCheckBox("自動更新")
         self.auto.setFocusPolicy(Qt.NoFocus)
         self.auto.toggled.connect(self._toggle_auto)
+        # clicked 只有使用者親手點才會發出，程式自動關閉時不會改掉偏好
+        self.auto.clicked.connect(
+            lambda on: self.settings.setValue("auto_shot", "on" if on else "off"))
         self.interval = QDoubleSpinBox()
         self.interval.setRange(0.5, 60)
         self.interval.setValue(2)
@@ -525,7 +528,7 @@ class MainWindow(QMainWindow):
             if tv.can_screenshot:  # ADB 模式
                 self.adb = tv
                 self._update_enabled()
-                self.grab()
+                self._start_screen()
             else:
                 self.attach_adb()
 
@@ -567,7 +570,7 @@ class MainWindow(QMainWindow):
             self.adb = candidate
             self.log("ADB 已連上，可以抓畫面和讀取 App 清單")
             self._update_enabled()
-            self.grab()
+            self._start_screen()
 
         def failed(_):
             self.adb_busy = False
@@ -758,6 +761,12 @@ class MainWindow(QMainWindow):
                 self._update_enabled()
 
         self.submit(adb.screenshot, done, failed, pool=self.shot_pool)
+
+    def _start_screen(self):
+        """ADB 可用時先抓一張；使用者沒關掉的話就持續自動更新。"""
+        if self.settings.value("auto_shot", "on") != "off":
+            self.auto.setChecked(True)
+        self.grab()
 
     def _toggle_auto(self, on: bool):
         if on and self.tv:

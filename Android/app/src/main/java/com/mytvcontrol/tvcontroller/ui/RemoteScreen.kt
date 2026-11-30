@@ -1,8 +1,17 @@
 package com.mytvcontrol.tvcontroller.ui
 
+import android.content.res.Configuration
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -25,6 +34,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mytvcontrol.tvcontroller.AppViewModel
+import com.mytvcontrol.tvcontroller.LIVE_INTERVALS
+import com.mytvcontrol.tvcontroller.REALTIME
 import com.mytvcontrol.tvcontroller.Link
 
 /** (顯示文字, 按鍵名稱, 無障礙說明) */
@@ -37,12 +48,39 @@ private val KEY_ROWS = listOf(
 
 @Composable
 fun RemoteScreen(model: AppViewModel) {
+    KeepScreenOn(model.live && model.link == Link.Connected)
+    // 用螢幕方向判斷，不用可用高度：鍵盤彈出時版面才不會整個切換、害輸入框失去焦點
+    if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+        Row(Modifier.fillMaxSize()) {
+            ScreenPanel(model, Modifier.weight(1.3f).fillMaxHeight(), fitHeight = true)
+            Controls(model, Modifier.weight(1f).fillMaxHeight())
+        }
+    } else {
+        // 電視畫面固定在上方，只有下面的按鈕會捲動
+        Column(Modifier.fillMaxSize()) {
+            ScreenPanel(model, Modifier.fillMaxWidth())
+            HorizontalDivider()
+            Controls(model, Modifier.fillMaxWidth().weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun KeepScreenOn(enabled: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(enabled) {
+        view.keepScreenOn = enabled // 正在看畫面時手機不要自動鎖定
+        onDispose { view.keepScreenOn = false }
+    }
+}
+
+@Composable
+private fun Controls(model: AppViewModel, modifier: Modifier) {
     val ready = model.link == Link.Connected && model.running == null
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ScreenPanel(model)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Key(model, "🔴 電源", "power", "電源", ready, Modifier.weight(1f))
             Key(model, "☀ 喚醒", "wake", "喚醒", ready, Modifier.weight(1f))
@@ -63,30 +101,109 @@ fun RemoteScreen(model: AppViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ScreenPanel(model: AppViewModel) {
-    val shape = RoundedCornerShape(12.dp)
-    Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(shape).background(Color.Black),
-        contentAlignment = Alignment.Center) {
-        val image = model.screen
-        if (image != null) {
-            Image(image, contentDescription = "電視畫面", contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize())
+private fun ScreenPanel(model: AppViewModel, modifier: Modifier, fitHeight: Boolean = false) {
+    var fullscreen by rememberSaveable { mutableStateOf(false) }
+    val typing = WindowInsets.isImeVisible // 打字時縮小畫面，輸入框才有位置
+    Column(modifier.padding(horizontal = 8.dp, vertical = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        val shape = RoundedCornerShape(10.dp)
+        val size = when {
+            typing -> Modifier.height(110.dp).aspectRatio(16f / 9f)
+            // 橫向：先扣掉下面工具列的高度，畫面用剩下的空間，才不會把工具列擠出去
+            fitHeight -> Modifier.weight(1f, fill = false).aspectRatio(16f / 9f, matchHeightConstraintsFirst = true)
+            else -> Modifier.fillMaxWidth().aspectRatio(16f / 9f)
         }
-        val hint = model.screenMessage.ifEmpty { if (image == null) "按「抓畫面」查看電視畫面（需開啟網路偵錯）" else "" }
-        if (hint.isNotEmpty()) {
-            Text(hint, color = Color.LightGray, textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.background(Color.Black.copy(alpha = .7f)).padding(12.dp))
+        // 影像元件本身的說明文字傳不到無障礙系統，所以標在外框
+        val description = if (model.streaming) Modifier.semantics { contentDescription = "電視即時畫面" } else Modifier
+        Box(size.then(description).clip(shape).background(Color.Black)
+            .clickable(enabled = model.screen != null || model.streaming, onClickLabel = "放大電視畫面") { fullscreen = true },
+            contentAlignment = Alignment.Center) {
+            val image = model.screen
+            if (image != null && !model.streaming) {
+                Image(image, contentDescription = "電視畫面", contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize())
+            }
+            // 放大時暫停這一條，同時只開一條串流
+            if (model.streaming && !fullscreen) {
+                LiveVideo(model.host.trim().substringBefore(':'), model.adbKeyDir, Modifier.fillMaxSize(),
+                    onFrame = model::streamStarted, onError = model::streamFailed)
+            }
+            if (image != null || model.streaming) {
+                if (!typing) Text("⛶ 點一下放大", color = Color.White, fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+                        .background(Color.Black.copy(alpha = .55f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp))
+            }
+            val hint = if (model.streaming) "" else model.screenMessage.ifEmpty {
+                if (image == null) "按「抓畫面」查看電視畫面（需開啟網路偵錯）" else ""
+            }
+            if (hint.isNotEmpty()) {
+                Text(hint, color = Color.LightGray, textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.background(Color.Black.copy(alpha = .7f)).padding(12.dp))
+            }
         }
+        if (!typing) ScreenToolbar(model)
     }
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        FilledTonalButton(onClick = { model.grab() }, enabled = model.link == Link.Connected && !model.grabbing) {
-            Text(if (model.grabbing) "抓取中…" else "📷 抓畫面")
+    if (fullscreen && (model.streaming || model.screen != null)) FullScreen(model) { fullscreen = false }
+}
+
+/** 抓畫面、更新秒數、自動更新放在同一列，省下高度。 */
+@Composable
+private fun ScreenToolbar(model: AppViewModel) {
+    val connected = model.link == Link.Connected
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        // 自動更新時文字和狀態固定，按鈕不會每抓一張就閃一下
+        FilledTonalButton(onClick = { model.grab() }, enabled = connected && !model.live && !model.grabbing,
+            contentPadding = PaddingValues(horizontal = 12.dp)) { Text("📷 抓畫面", maxLines = 1) }
+        Spacer(Modifier.weight(1f))
+        StepButton("−", "縮短間隔", model.liveInterval > LIVE_INTERVALS.first()) { model.stepInterval(-1) }
+        Text(if (model.liveInterval == REALTIME) "即時" else "${model.liveInterval.toString().removeSuffix(".0")} 秒",
+            Modifier.width(52.dp),
+            textAlign = TextAlign.Center, fontSize = 14.sp, maxLines = 1)
+        StepButton("＋", "拉長間隔", model.liveInterval < LIVE_INTERVALS.last()) { model.stepInterval(1) }
+        Spacer(Modifier.weight(1f))
+        Text("自動", fontSize = 14.sp, modifier = Modifier.padding(end = 6.dp))
+        Switch(checked = model.live, onCheckedChange = model::userSetLive, enabled = connected,
+            modifier = Modifier.semantics { contentDescription = "自動更新" })
+    }
+}
+
+@Composable
+private fun StepButton(label: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, enabled = enabled, contentPadding = PaddingValues(0.dp),
+        modifier = Modifier.size(40.dp).semantics { contentDescription = description }) { Text(label, fontSize = 18.sp) }
+}
+
+/** 全螢幕看畫面；手機直拿時把 16:9 畫面轉 90 度，才能放到最大。 */
+@Composable
+private fun FullScreen(model: AppViewModel, onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(Color.Black).clickable(onClickLabel = "關閉放大畫面", onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            val fit = if (maxHeight > maxWidth) Modifier.requiredSize(maxHeight, maxWidth).rotate(90f)
+            else Modifier.fillMaxSize()
+            if (model.streaming) {
+                // 影像元件固定 16:9，轉向時比例才不會變形
+                LiveVideo(model.host.trim().substringBefore(':'), model.adbKeyDir,
+                    fit.aspectRatio(16f / 9f),
+                    onFrame = model::streamStarted, onError = { model.streamFailed(it); onClose() })
+                // 蓋一層透明的點擊區，影像元件才不會吃掉點擊
+                Box(Modifier.fillMaxSize().semantics { contentDescription = "放大的電視畫面" }
+                    .clickable(onClickLabel = "關閉放大畫面", onClick = onClose))
+            } else {
+                model.screen?.let {
+                    Image(it, contentDescription = "放大的電視畫面", contentScale = ContentScale.Fit, modifier = fit)
+                }
+            }
+            Text("點一下返回", color = Color.White, fontSize = 12.sp,
+                modifier = Modifier.align(Alignment.BottomStart).navigationBarsPadding().padding(12.dp)
+                    .background(Color.Black.copy(alpha = .55f), RoundedCornerShape(6.dp)).padding(8.dp))
         }
-        Text("自動更新", Modifier.weight(1f), textAlign = TextAlign.End)
-        Switch(checked = model.live, onCheckedChange = model::setLiveEnabled,
-            enabled = model.link == Link.Connected)
     }
 }
 
@@ -96,6 +213,9 @@ private fun Key(
     enabled: Boolean, modifier: Modifier = Modifier, height: Int = 52,
 ) {
     val haptic = LocalHapticFeedback.current
+    val result = model.feedback?.takeIf { it.key == key }
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     FilledTonalButton(
         onClick = {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -103,12 +223,21 @@ private fun Key(
         },
         enabled = enabled, shape = RoundedCornerShape(14.dp),
         colors = ButtonDefaults.filledTonalButtonColors(
-            containerColor = if (key == "enter") Color(0xFF3A4452) else Color(0xFF2A313B),
+            containerColor = when {
+                result?.ok == false -> Color(0xFFB3261E)
+                pressed || result != null -> Accent
+                key == "enter" -> Color(0xFF3A4452)
+                else -> Color(0xFF2A313B)
+            },
             contentColor = Color(0xFFE8EAED),
         ),
+        interactionSource = interaction,
         contentPadding = PaddingValues(2.dp),
         modifier = modifier.height(height.dp).semantics { contentDescription = description },
-    ) { Text(label, fontSize = if (height > 60) 22.sp else 15.sp, maxLines = 1) }
+    ) {
+        val mark = when (result?.ok) { true -> "✓ "; false -> "✗ "; null -> "" }
+        Text(mark + label, fontSize = if (height > 60) 22.sp else 15.sp, maxLines = 1)
+    }
 }
 
 @Composable

@@ -11,6 +11,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import com.mytvcontrol.tvcontroller.AppViewModel
 import com.mytvcontrol.tvcontroller.Link
 
@@ -54,6 +58,30 @@ private fun MainScreen(model: AppViewModel) {
 
 @Composable
 private fun ConnectionBar(model: AppViewModel) {
+    val status = when {
+        model.running != null -> "🔵 巨集執行中"
+        model.link == Link.Connected -> "🟢 已連上電視"
+        model.link == Link.Connecting -> "🟡 連線中…"
+        else -> "⚪ 未連線"
+    }
+    // 「已連線」和狀態重複，不用再顯示一次
+    val note = model.message.takeIf { it.isNotEmpty() && it != "已連線" }
+    if (model.link == Link.Connected) {
+        // 連上後收成一列，把高度留給電視畫面和按鈕
+        Column(Modifier.statusBarsPadding().padding(start = 16.dp, end = 4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(status, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(note ?: model.host, style = MaterialTheme.typography.bodySmall, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
+                TextButton(onClick = { model.disconnect() }) { Text("中斷") }
+                TextButton(onClick = { model.openWizard() },
+                    modifier = Modifier.semantics { contentDescription = "設定精靈" }) { Text("🧭", fontSize = 20.sp) }
+            }
+        }
+        return
+    }
     Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("tv 控制器", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
@@ -68,20 +96,10 @@ private fun ConnectionBar(model: AppViewModel) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             )
             Button(onClick = { if (model.link == Link.Disconnected) model.connect() else model.disconnect() }) {
-                Text(when (model.link) {
-                    Link.Disconnected -> "連線"
-                    Link.Connecting -> "取消"
-                    Link.Connected -> "中斷"
-                })
+                Text(if (model.link == Link.Connecting) "取消" else "連線")
             }
         }
-        val status = when {
-            model.running != null -> "🔵 巨集執行中"
-            model.link == Link.Connected -> "🟢 已連上電視"
-            model.link == Link.Connecting -> "🟡 連線中…"
-            else -> "⚪ 未連線"
-        }
-        Text(if (model.message.isEmpty()) status else "$status　${model.message}",
+        Text(if (note == null) status else "$status　$note",
             style = MaterialTheme.typography.bodySmall, maxLines = 2,
             modifier = Modifier.padding(top = 4.dp))
     }

@@ -6,7 +6,10 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 -app
 main, #login { max-width: 420px; margin: 0 auto; }
 #login { display: flex; flex-direction: column; gap: 12px; padding-top: 18vh; }
 header, .row { display: flex; align-items: center; gap: 8px; }
-header { justify-content: space-between; padding: 10px 0; position: sticky; top: 0; background: var(--bg); z-index: 1; }
+header { justify-content: space-between; padding: 6px 0; }
+/* 電視畫面連同狀態列固定在上方，往下捲按鈕時看得到畫面 */
+.top { position: sticky; top: env(safe-area-inset-top); z-index: 1; background: var(--bg); padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid #2a313b; }
+#screenBox { margin-bottom: 0; }
 h1 { text-align: center; margin: 0 0 8px; }
 .password-row { display: flex; gap: 8px; }
 .password-row input { flex: 1; min-width: 0; }
@@ -19,6 +22,11 @@ input[type="checkbox"] { width: auto; }
 button { font: inherit; color: var(--text); background: var(--btn); border: 0; border-radius: 12px; min-height: 48px; padding: 8px 14px;
   touch-action: manipulation; user-select: none; -webkit-user-select: none; cursor: pointer; }
 button:active { background: var(--accent); }
+/* 送出的按鍵亮橘色加勾，失敗亮紅色 */
+button.sent, button.sent:disabled { background: var(--accent); }
+button.sent::after { content: " ✓"; }
+button.failed { background: #b3261e; }
+button.failed::after { content: " ✗"; }
 button:disabled { opacity: .35; cursor: default; }
 .primary, #login button { background: var(--accent); color: #fff; }
 .danger { background: #a32d2d; }
@@ -33,10 +41,13 @@ button:disabled { opacity: .35; cursor: default; }
 .macro .run { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; }
 .macro.running .run { outline: 2px solid var(--accent); opacity: 1; }
 .macro small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#shot { display: block; width: 100%; border-radius: 12px; background: #000; margin-bottom: 8px; }
+#shot { display: block; width: 100%; max-height: 40vh; object-fit: contain; border-radius: 12px; background: #000; margin-bottom: 8px; }
 #shotHint { margin: 0 0 8px; padding: 28px 12px; text-align: center; color: var(--muted); background: #000; border-radius: 12px; }
 #screenBox label { white-space: nowrap; }
 #shotTime { margin-left: auto; color: var(--muted); }
+/* 橫拿手機時高度不夠，固定畫面會把按鈕全擋住 */
+@media (orientation: landscape) and (max-height: 600px) { .top { position: static; } }
+#interval { padding: 8px 6px; font: inherit; color: var(--text); background: var(--card); border: 1px solid #39424e; border-radius: 10px; }
 #log { color: var(--muted); font-size: 13px; max-height: 140px; overflow: auto; overflow-wrap: anywhere; }
 .error { color: #ff8a80; margin: 4px 0; min-height: 1em; }
 dialog { width: min(420px, calc(100% - 24px)); max-height: 92vh; border: 0; border-radius: 16px; background: var(--card); color: var(--text); padding: 16px; }

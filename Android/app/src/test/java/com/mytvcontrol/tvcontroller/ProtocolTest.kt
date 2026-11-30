@@ -90,6 +90,38 @@ class ProtocolTest {
         assertEquals(listOf("wake", "open com.greenhill.taiwan_news_yt", "down"), done)
     }
 
+    @Test fun nalSplittingSurvivesAnyChunking() {
+        val nals = listOf(byteArrayOf(0x67, 1, 2, 0, 0, 3, 1), byteArrayOf(0x68, 9), ByteArray(200_000) { (it % 250 + 2).toByte() },
+            byteArrayOf(0x41, 5, 5, 5))
+        // 混用 3 和 4 位元組起始碼
+        val stream = ByteArrayOutputStream().apply {
+            nals.forEachIndexed { i, n -> write(if (i % 2 == 0) byteArrayOf(0, 0, 0, 1) else byteArrayOf(0, 0, 1)); write(n) }
+        }.toByteArray()
+        for (size in listOf(1, 2, 3, 5, 4096, 65536, stream.size)) {
+            val splitter = NalSplitter()
+            val got = mutableListOf<ByteArray>()
+            stream.toList().chunked(size).forEach { splitter.feed(it.toByteArray()) { n -> got += n } }
+            splitter.flush { got += it }
+            assertEquals("chunk $size", nals.size, got.size)
+            nals.zip(got).forEach { (a, b) -> assertArrayEquals("chunk $size", byteArrayOf(0, 0, 0, 1) + a, b) }
+        }
+    }
+
+    @Test fun idleStreamDeliversLastFrame() {
+        val out = java.io.PipedOutputStream()
+        val input = java.io.PipedInputStream(out, 1 shl 16)
+        val got = java.util.concurrent.LinkedBlockingQueue<Int>()
+        val stop = java.util.concurrent.atomic.AtomicBoolean(false)
+        val worker = kotlin.concurrent.thread { pumpNals(input, { stop.get() }) { got.add(NalSplitter.type(it)) } }
+        out.write(byteArrayOf(0, 0, 0, 1, 0x65, 7, 7)); out.flush()
+        // 畫面靜止：沒有下一個起始碼，也要在短時間內拿到這一格
+        assertEquals(5, got.poll(2, java.util.concurrent.TimeUnit.SECONDS))
+        stop.set(true)
+        out.close()
+        worker.join(2000)
+        assertFalse(worker.isAlive)
+    }
+
     @Test fun macroRules() {
         assertEquals(4, parseSteps("Enter, down*2 wait:1.5").size)
         for (bad in listOf("entr", "wait:x", "wait:-1", "wait:nan", "wait:601", "down*0", "down*51", "down*")) {

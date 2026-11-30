@@ -1,12 +1,14 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const STORE = "tvRemotePassword";
+const LIVE_STORE = "tvRemoteLive"; // 使用者手動關掉自動更新時記住
+let liveStarted = false; // 每次連上只自動啟動一次，失敗後不一直重試
 let ws = null, password = "", authed = false, retryTimer = null, nextId = 1;
 let agentOnline = false, state = { tv: false, running: null, macros: [] };
 let editing = null;
 let appList = null; // 電視上的 App，第一次編輯時向代理程式要
-let shooting = false, liveTimer = null;
-const LIVE_PAUSE = 1500; // 上一張收到後再等這麼久，慢的網路才不會堆積
+let shooting = false, liveTimer = null, refreshAgain = false;
+const INTERVAL_STORE = "tvRemoteInterval";
 const waiting = new Map(); // id -> {done, timer}
 
 function log(message) {
@@ -24,6 +26,7 @@ function connect() {
   ws.onmessage = (event) => handle(JSON.parse(event.data));
   ws.onclose = () => {
     authed = false;
+    liveStarted = false; // 重新連上後再自動開始
     failWaiting("連線中斷");
     render();
     if (password) retryTimer = setTimeout(connect, 2000);
@@ -42,7 +45,7 @@ function handle(message) {
     logout(message.locked ? "錯誤次數太多，請 10 分鐘後再試" : "密碼錯誤");
   } else if (message.type === "agent") {
     agentOnline = message.online;
-    if (!agentOnline) { state.tv = false; state.running = null; }
+    if (!agentOnline) { state.tv = false; state.running = null; liveStarted = false; }
   } else if (message.type === "state") {
     agentOnline = true;
     state = message;
@@ -57,6 +60,15 @@ function handle(message) {
     }
   }
   render();
+  autoStartLive();
+}
+
+function autoStartLive() {
+  if (liveStarted || !(authed && agentOnline && state.tv) || document.hidden) return;
+  liveStarted = true;
+  if (localStorage.getItem(LIVE_STORE) === "off") return;
+  $("live").checked = true;
+  grab();
 }
 
 function failWaiting(reason) {
@@ -133,8 +145,10 @@ async function grab() {
     $("shot").hidden = false;
     $("shotHint").hidden = true;
     $("shotTime").textContent = new Date().toLocaleTimeString("zh-TW", { hour12: false });
-    scheduleLive();
+    if (refreshAgain) { refreshAgain = false; liveTimer = setTimeout(grab, 100); }
+    else scheduleLive();
   } else {
+    refreshAgain = false;
     $("live").checked = false; // 失敗就停下來，不要一直重試
     $("shotHint").textContent = reply.error;
     $("shotHint").hidden = false;
@@ -144,7 +158,8 @@ async function grab() {
 
 function scheduleLive() {
   clearTimeout(liveTimer);
-  if ($("live").checked && !document.hidden) liveTimer = setTimeout(grab, LIVE_PAUSE);
+  // 上一張收到後才開始計時，慢的網路不會堆積
+  if ($("live").checked && !document.hidden) liveTimer = setTimeout(grab, Number($("interval").value) * 1000);
 }
 
 function clearScreen() {
@@ -158,7 +173,17 @@ function clearScreen() {
 }
 
 $("grab").onclick = grab;
-$("live").onchange = () => ($("live").checked ? grab() : clearTimeout(liveTimer));
+const savedInterval = localStorage.getItem(INTERVAL_STORE);
+$("interval").value = [...$("interval").options].some((o) => o.value === savedInterval) ? savedInterval : "1.5";
+$("interval").onchange = () => {
+  localStorage.setItem(INTERVAL_STORE, $("interval").value);
+  if (!shooting) scheduleLive(); // 立刻用新的秒數重新計時
+};
+$("live").onchange = () => {
+  localStorage.setItem(LIVE_STORE, $("live").checked ? "on" : "off");
+  if ($("live").checked) grab();
+  else clearTimeout(liveTimer);
+};
 
 function openEditor(index) {
   const macro = state.macros[index];
@@ -222,10 +247,29 @@ $("editForm").addEventListener("submit", async (event) => {
 $("cancelEdit").onclick = () => $("editor").close();
 $("stop").onclick = () => command("stop");
 
+function flash(button, className) {
+  clearTimeout(button.flashTimer);
+  button.classList.remove("sent", "failed");
+  if (className) {
+    button.classList.add(className);
+    button.flashTimer = setTimeout(() => button.classList.remove(className), 700);
+  }
+}
+
+// 按鍵後提早抓下一張，讓人很快看到電視的反應
+function refreshSoon() {
+  if (shooting) { refreshAgain = true; return; } // 抓到一半才按的鍵，抓完要再補一張
+  clearTimeout(liveTimer);
+  if (!$("shot").hidden) liveTimer = setTimeout(grab, 300);
+}
+
 for (const button of document.querySelectorAll("[data-key]")) {
-  button.addEventListener("click", () => {
+  button.addEventListener("click", async () => {
     navigator.vibrate?.(15);
-    command("key", { key: button.dataset.key });
+    flash(button, "sent"); // 按下立刻變色；送不出去再改成紅色
+    const reply = await command("key", { key: button.dataset.key });
+    if (reply.ok) refreshSoon();
+    else flash(button, "failed");
   });
 }
 
@@ -258,6 +302,7 @@ function logout(reason = "") {
   clearTimeout(retryTimer);
   if (ws) { ws.onclose = null; ws.close(); }
   failWaiting("已登出");
+  liveStarted = false;
   appList = null;
   clearScreen();
   if ($("editor").open) $("editor").close();

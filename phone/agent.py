@@ -47,7 +47,7 @@ class Agent:
                  screen=None):
         self.tv = tv
         self.screen = screen
-        self.shooting = False
+        self.shot_task: asyncio.Task | None = None  # 進行中的抓圖
         self.macro_path = macro_path
         self.load_wait = load_wait
         self.ws = None
@@ -126,13 +126,10 @@ class Agent:
     async def screenshot(self) -> dict:
         if self.screen is None:
             raise TVError("代理程式沒有啟用截圖功能")
-        if self.shooting:  # 一次只抓一張，避免要求越積越多
-            raise TVError("上一張畫面還在抓取中")
-        self.shooting = True
-        try:
-            data = await asyncio.to_thread(self.screen.jpeg)
-        finally:
-            self.shooting = False
+        # 多支手機同時要畫面時共用同一次抓圖：不會越積越多，也不用讓誰失敗
+        if self.shot_task is None or self.shot_task.done():
+            self.shot_task = asyncio.create_task(asyncio.to_thread(self.screen.jpeg))
+        data = await asyncio.shield(self.shot_task)
         return {"image": base64.b64encode(data).decode("ascii")}
 
     async def start_macro(self, index) -> None:

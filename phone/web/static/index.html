@@ -24,6 +24,7 @@
 </form>
 
 <main id="app" hidden>
+  <div class="top">
   <header>
     <span id="status">連線中…</span>
     <button id="logout" type="button">登出</button>
@@ -35,9 +36,16 @@
     <div class="row">
       <button id="grab" type="button">📷 抓畫面</button>
       <label><input id="live" type="checkbox"> 自動更新</label>
+      <select id="interval" aria-label="每張之間等待" title="每張之間等待">
+        <option value="0.5">0.5 秒</option><option value="1">1 秒</option><option value="1.5">1.5 秒</option>
+        <option value="2">2 秒</option><option value="3">3 秒</option><option value="5">5 秒</option>
+        <option value="10">10 秒</option><option value="15">15 秒</option><option value="30">30 秒</option>
+        <option value="60">60 秒</option>
+      </select>
       <small id="shotTime"></small>
     </div>
   </section>
+  </div>
 
   <section id="remote">
     <div class="grid two">

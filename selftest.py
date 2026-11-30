@@ -362,6 +362,29 @@ def test_gui_presets_persist():
     again.close()
 
 
+def test_gui_auto_refresh_default_and_remembered():
+    settings = QSettings(str(tmp / "settings.ini"), QSettings.IniFormat)
+    settings.remove("auto_shot")
+    w = connected_window()
+    assert w.auto.isChecked() and w.refresh_timer.isActive()  # 預設開啟
+    w.auto.click()  # 使用者手動關掉
+    assert not w.auto.isChecked() and not w.refresh_timer.isActive()
+    w.close()
+    again = connected_window()
+    assert not again.auto.isChecked()  # 記住選擇
+    again.auto.click()
+    wait_until(lambda: not again.shot_busy)
+    flag = tmp / "offline"
+    flag.touch()
+    try:
+        again.grab()
+        wait_until(lambda: not again.auto.isChecked())  # 失敗自動停止，但不改偏好
+    finally:
+        flag.unlink()
+    assert again.settings.value("auto_shot") == "on"
+    again.close()
+
+
 def test_gui_offline_stops_auto_refresh():
     w = connected_window()
     w.interval.setValue(0.5)
@@ -965,6 +988,17 @@ async def relay_scenario():
                 await receive_until(phone, lambda m: m["type"] == "state" and m["running"] is None)
                 assert fake.sent == ["wake"], fake.sent
                 assert any("monkey -p com.example.live" in c for c in calls())
+
+                reset()  # 三個要求同時進來：全部成功，但只向電視抓一次
+                for number in (901, 902, 903):
+                    await phone.send_json({"type": "cmd", "id": number, "action": "shot"})
+                got = {}
+                while len(got) < 3:
+                    m = await receive_until(
+                        phone, lambda m: m["type"] == "reply" and m["id"] > 900)
+                    got[m["id"]] = m
+                assert all(m["ok"] for m in got.values()), got
+                assert sum("screencap" in c for c in calls()) == 1, calls()
 
                 reply = await command("shot")
                 assert reply["ok"], reply

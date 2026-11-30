@@ -7,7 +7,7 @@
 | Windows 64 位元 | `mytv-desktop-windows-x64.zip` | `mytv-phone-windows-x64.zip` |
 
 **Android 手機（8.0 以上）**：下載 `.apk`，直接安裝 App「tv 控制器」。手機直接連電視，不需要電腦。
-安裝時要允許「安裝不明應用程式」。檔名有 `-debug` 的版本，更新時要先解除安裝舊版（配對和巨集要重設）。
+安裝時要允許「安裝不明應用程式」。目前是 debug 簽章版：裝新版若提示簽章衝突，要先解除安裝舊版（配對和巨集要重設）。
 
 解壓縮後：桌面版開 `MyTVRemote`，手機版開資料夾裡的 `MyTVPhone`。
 

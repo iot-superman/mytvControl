@@ -1,5 +1,20 @@
 # 小米電視遙控
 
+## 下載
+
+每次更新 `main` 後 GitHub Actions 會自動建置；下面連結永遠指向最新版。[所有版本](https://github.com/iot-superman/mytvControl/releases)
+
+| 電腦 | 桌面版 | 手機網頁版（在電腦執行） | 開啟方式 |
+|---|---|---|---|
+| Windows 64 位元 | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-desktop-windows-x64.zip) | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-phone-windows-x64.zip) | 解壓後點 `MyTVRemote.exe`／`MyTVPhone.exe` |
+| Mac（Apple 晶片 M1 以上） | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-desktop-mac-arm64.zip) | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-phone-mac-arm64.zip) | 解壓後開 `MyTVRemote.app`／`MyTVPhone` |
+| Mac（Intel） | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-desktop-mac-x86_64.zip) | [⬇ 下載](https://github.com/iot-superman/mytvControl/releases/latest/download/mytv-phone-mac-x86_64.zip) | 同上 |
+
+📱 **Android App「tv 控制器」（8.0 以上）：[⬇ 下載 APK](https://github.com/iot-superman/mytvControl/releases/latest/download/tv-controller-android.apk)**
+目前是 debug 簽章版，每次自動建置的簽章不同；要更新時需先解除安裝舊版（配對和巨集要重設）。
+
+Mac／Windows 版沒有付費簽章，第一次開啟的方法見各版本的發佈說明。檔案可用 [SHA256SUMS.txt](https://github.com/iot-superman/mytvControl/releases/latest/download/SHA256SUMS.txt) 核對。
+
 | 資料夾 | 內容 |
 |---|---|
 | `desktop/` | 桌面版（Python + Qt） |
@@ -62,12 +77,12 @@ APK 在 `Android/app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 自動建置與發佈（GitHub Actions）
 
-`.github/workflows/build.yml`：推到 `main`、開 PR 或手動執行時，會在 Mac（Apple 晶片、Intel）和 Windows 測試並打包，
-成品在該次執行的 Artifacts。推送版本標籤才會發佈到 Releases 給人下載：
+`.github/workflows/build.yml`：在 Mac（Apple 晶片、Intel）、Windows 和 Ubuntu（Android）測試並打包。
+推到 `main` 且全部成功時，自動發佈成 `v1.0.<執行編號>`；開 PR 只建置不發佈。要指定版本號就推標籤：
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 ## 巨集腳本語法（三個版本相同）
