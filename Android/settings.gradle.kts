@@ -7,3 +7,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "tv-controller"
 include(":app")
+
+include(":tvaudio") // 裝在電視上的聲音傳送小程式

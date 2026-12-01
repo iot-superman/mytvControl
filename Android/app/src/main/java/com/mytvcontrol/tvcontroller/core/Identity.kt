@@ -23,6 +23,9 @@ import java.security.PrivateKey
 /** 手機的身分（自簽憑證＋私鑰）。電視配對時記住它，之後靠它認得這支手機。 */
 class Identity(val privateKey: PrivateKey, val certificate: X509Certificate) {
 
+    /** 舊版每支手機都用同一個憑證名稱，同名的裝置配對後可能互相取代。 */
+    val usesSharedName: Boolean get() = certificate.subjectX500Principal.name == "CN=$SHARED_NAME"
+
     fun connect(host: String, port: Int, timeoutMs: Int): SSLSocket {
         val store = KeyStore.getInstance("PKCS12").apply {
             load(null, null)
@@ -56,7 +59,14 @@ class Identity(val privateKey: PrivateKey, val certificate: X509Certificate) {
         // 檔案放在 App 私有目錄；這組字串只是 PKCS12 格式需要，不是保護機制
         private val PASSWORD = "tvcontroller".toCharArray()
 
-        fun generate(name: String = "tv-controller"): Identity {
+        const val SHARED_NAME = "tv-controller"
+
+        private fun uniqueName(): String {
+            val suffix = ByteArray(4).also { SecureRandom().nextBytes(it) }
+            return "$SHARED_NAME-" + suffix.joinToString("") { "%02x".format(it) }
+        }
+
+        fun generate(name: String = uniqueName()): Identity {
             val pair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
             val subject = X500Name("CN=$name")
             val now = System.currentTimeMillis()

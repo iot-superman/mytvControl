@@ -1,6 +1,7 @@
 package com.mytvcontrol.tvcontroller
 
 import android.app.Application
+import android.os.Build
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
@@ -28,7 +29,10 @@ enum class Pairing { Idle, Working, WaitingCode, Done }
 
 private val HOST_PATTERN = Regex("[A-Za-z0-9][A-Za-z0-9.\\-]*")
 private const val MAX_PENDING_KEYS = 3
+private const val SCAN_MS = 8_000L
 const val WIZARD_PAIR_STEP = 2
+
+enum class SoundSetup { Unknown, Missing, Outdated, Ready, Verified }
 /** 自動更新方式：REALTIME 是即時影像；其他是定時截圖，上一張收到後再等幾秒 */
 const val REALTIME = 0f
 val LIVE_INTERVALS = listOf(REALTIME, 0.5f, 1f, 1.5f, 2f, 3f, 5f, 10f, 15f, 30f, 60f)
@@ -75,6 +79,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var foregroundState by mutableStateOf(true)
     /** 為真時畫面由 LiveVideo 播放即時串流 */
     val streaming get() = live && liveInterval == REALTIME && link == Link.Connected && foregroundState
+    /** 使用者要聽聲音（不記住：打開可能需要在電視上按同意） */
+    var soundOn by mutableStateOf(false)
+        private set
+    var soundMessage by mutableStateOf("")
+        private set
+    var soundPlaying by mutableStateOf(false)
+        private set
+    var askSoundInstall by mutableStateOf(false)
+        private set
+    /** 設定精靈裡「電視聲音」那一步的狀態 */
+    var soundSetup by mutableStateOf(SoundSetup.Unknown)
+        private set
+    var soundSetupBusy by mutableStateOf(false)
+        private set
+    var soundSetupMessage by mutableStateOf("")
+        private set
+    private var soundSetupJob: Job? = null
+    @Volatile private var soundProbe: AdbScreen? = null
+    private var soundSession: SoundSession? = null
+    private var soundJob: Job? = null
     var feedback by mutableStateOf<KeyFeedback?>(null)
         private set
     private var feedbackJob: Job? = null
@@ -141,25 +165,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         wantConnection = true
         say("連線到 $target …")
         connectJob = viewModelScope.launch {
-            var created: TvRemote? = null
             try {
-                withContext(Dispatchers.IO) {
-                    lateinit var client: TvRemote
-                    client = TvRemote(target, identity(), onClosed = { reason ->
-                        main.post { lost(client, reason) }
-                    })
-                    created = client
-                    client.connect()
+                var address = target
+                val client = try {
+                    open(target)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 路由器可能換了電視的 IP；找不到同一台就照原本的錯誤處理
+                    val moved = relocate(target) ?: throw e
+                    address = moved.first
+                    moved.second
                 }
-                ensureActive()
-                remote = created
+                remote = client
+                if (address != target) hostChanged(address)
                 link = Link.Connected
-                prefs.edit().putString("host", target).apply()
-                say("已連線")
+                prefs.edit().putString("host", address).putString("tv_cert", client.serverFingerprint).apply()
+                say(if (address == target) "已連線" else "電視換了 IP，已改連 $address")
                 // 沒有手動關掉的話，連上就開始自動更新畫面
                 if (prefs.getBoolean("live", true)) setLiveEnabled(true) else grab()
             } catch (e: CancellationException) {
-                created?.close()
                 throw e
             } catch (e: NeedPairingException) {
                 link = Link.Disconnected
@@ -170,6 +195,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 link = Link.Disconnected
                 say(e.message ?: "連線失敗")
             }
+        }
+    }
+
+    private suspend fun open(target: String, timeoutMs: Int = 8_000): TvRemote {
+        var created: TvRemote? = null
+        var done = false
+        try {
+            withContext(Dispatchers.IO) {
+                lateinit var client: TvRemote
+                client = TvRemote(target, identity(), onClosed = { reason -> main.post { lost(client, reason) } })
+                created = client
+                client.connect(timeoutMs)
+            }
+            done = true
+            return created!!
+        } finally {
+            if (!done) created?.close() // 失敗或中途取消都不能留下連線
+        }
+    }
+
+    /** 上次連成功的電視連不到時，掃描找同一張憑證的電視。回傳（新 IP, 連線）。 */
+    private suspend fun relocate(oldHost: String): Pair<String, TvRemote>? {
+        val expected = prefs.getString("tv_cert", "").orEmpty()
+        if (expected.isEmpty() || !pairedBefore(oldHost)) return null
+        say("連不到 $oldHost，找找看電視是不是換了 IP…")
+        scan()
+        val tried = mutableSetOf(oldHost)
+        try {
+            return withTimeoutOrNull(15_000) {
+                var match: Pair<String, TvRemote>? = null
+                while (match == null) {
+                    val next = found.firstOrNull { it.ip !in tried }
+                    if (next == null) {
+                        if (!scanning) break
+                        delay(300)
+                        continue
+                    }
+                    tried.add(next.ip)
+                    val client = try {
+                        open(next.ip, 4_000)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        continue
+                    }
+                    if (client.serverFingerprint == expected) match = next.ip to client else client.close()
+                }
+                match
+            }
+        } finally {
+            stopScan()
         }
     }
 
@@ -185,6 +261,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         wantConnection = false
         connectJob?.cancel()
         stopMacro()
+        stopSound()
         setLiveEnabled(false)
         remote?.close()
         remote = null
@@ -358,6 +435,152 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- 設定精靈：電視聲音 ----------
+    private fun soundSetupTask(message: String, work: suspend () -> Unit) {
+        if (soundSetupBusy) return
+        soundSetupBusy = true
+        soundSetupMessage = message
+        soundSetupJob = viewModelScope.launch {
+            try {
+                work()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                soundSetupMessage = "⚠️ ${e.message ?: "失敗"}"
+            }
+            soundSetupBusy = false
+        }
+    }
+
+    fun checkSoundSender() = soundSetupTask("檢查電視…（跳出「允許偵錯」時請按允許）") {
+        val version = withAdb { it.audioVersion() }
+        soundSetup = when {
+            version == null -> SoundSetup.Missing
+            version < AUDIO_REQUIRED_VERSION -> SoundSetup.Outdated
+            else -> SoundSetup.Ready
+        }
+        soundSetupMessage = when (soundSetup) {
+            SoundSetup.Missing -> "電視上還沒安裝。按「安裝到電視」。"
+            SoundSetup.Outdated -> "電視上是舊版。按「更新」，更新後要重新同意。"
+            else -> "✅ 電視上已安裝最新版。按「測試聲音」。"
+        }
+    }
+
+    fun installSoundSender() = soundSetupTask("安裝中…電視若跳出確認，請按允許") {
+        val apk = soundSenderApk()
+        withAdb { it.installAudio(apk) }
+        soundSetup = SoundSetup.Ready
+        soundSetupMessage = "✅ 安裝完成。按「測試聲音」。"
+    }
+
+    fun testSound() = soundSetupTask("開啟聲音中…") {
+        val target = cleanHost() ?: throw TvException("請先輸入電視 IP")
+        val peak = coroutineScope {
+            val probe = async(Dispatchers.IO) {
+                // 另開一條連線，等電視同意的期間不卡住抓畫面
+                AdbScreen(target, adbKeyDir).use { connection ->
+                    soundProbe = connection
+                    connection.probeAudio({ !isActive }) { text ->
+                        main.post { if (soundSetupBusy) soundSetupMessage = text }
+                    }
+                }
+            }
+            probe.await()
+        } ?: return@soundSetupTask
+        soundSetup = SoundSetup.Verified
+        soundSetupMessage = if (peak > 0) "✅ 成功收到電視聲音！連線後打開「即時聲音」就能聽。"
+        else "⚠️ 連線正常，但收到的是靜音。請確認節目正在出聲；有些 App 不允許聲音被擷取。"
+        if (peak == 0) soundSetup = SoundSetup.Ready
+    }
+
+    /** 離開這一步、換電視或關掉精靈時呼叫。 */
+    fun cancelSoundSetup() {
+        if (!soundSetupBusy) return
+        soundSetupJob?.cancel()
+        soundSetupBusy = false
+        soundSetupMessage = ""
+        val connection = soundProbe
+        soundProbe = null
+        // 關閉連線，讓卡在讀取中的執行緒立刻結束
+        viewModelScope.launch(Dispatchers.IO) { runCatching { connection?.close() } }
+    }
+
+    private suspend fun soundSenderApk(): File = withContext(Dispatchers.IO) {
+        File(getApplication<Application>().cacheDir, TV_AUDIO_APK).also { file ->
+            getApplication<Application>().assets.open(TV_AUDIO_APK).use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+        }
+    }
+
+    // ---------- 即時聲音 ----------
+    fun setSound(on: Boolean) {
+        stopSound()
+        if (!on || link != Link.Connected) return
+        soundOn = true
+        soundMessage = "準備中…"
+        soundJob = viewModelScope.launch {
+            try {
+                if (withAdb { it.audioInstalled() }) startSoundSession() else askSoundInstall = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                soundFailed(e.message ?: "無法開啟聲音")
+            }
+        }
+    }
+
+    fun confirmSoundInstall(agreed: Boolean) {
+        if (!askSoundInstall) return
+        askSoundInstall = false
+        if (!agreed) return stopSound()
+        soundMessage = "安裝或更新中…電視若跳出確認，請按允許"
+        soundJob = viewModelScope.launch {
+            try {
+                val apk = soundSenderApk()
+                withAdb { it.installAudio(apk) }
+                startSoundSession()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                soundFailed("安裝失敗：${e.message}")
+            }
+        }
+    }
+
+    private fun startSoundSession() {
+        val target = cleanHost() ?: return stopSound()
+        if (!soundOn || !foreground) return
+        soundSession?.stop()
+        lateinit var session: SoundSession
+        // 回呼來自背景執行緒；已經換掉的舊連線一律不理會
+        fun ifCurrent(action: () -> Unit) {
+            main.post { if (soundSession === session) action() }
+        }
+        soundMessage = "連線中…"
+        session = SoundSession(target, adbKeyDir,
+            onStatus = { text -> ifCurrent { soundMessage = text } },
+            onStarted = { ifCurrent { soundPlaying = true; soundMessage = "播放中" } },
+            onError = { reason -> ifCurrent { soundFailed(reason) } })
+        soundSession = session
+    }
+
+    private fun soundFailed(reason: String) {
+        stopSound()
+        soundMessage = reason
+        addLog("即時聲音停止：$reason")
+    }
+
+    private fun stopSound() {
+        soundJob?.cancel()
+        soundSession?.stop()
+        soundSession = null
+        soundOn = false
+        soundPlaying = false
+        askSoundInstall = false
+        soundMessage = ""
+    }
+
     fun loadApps() {
         if (loadingApps) return
         loadingApps = true
@@ -508,6 +731,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeWizard(connectNow: Boolean) {
+        cancelSoundSetup()
         stopScan()
         cancelPairing()
         showWizard = false
@@ -516,22 +740,61 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (connectNow) connect()
     }
 
-    fun scan() {
+    /** 使用者自己打或選過 IP 之後，自動搜尋不能再蓋掉它。 */
+    private var hostChosen = false
+
+    fun chooseHost(value: String) {
+        hostChosen = true
+        hostChanged(value)
+    }
+
+    /** 主畫面的「搜尋」：找完自動填入。 */
+    fun search() {
+        hostChosen = false
+        scan(autoFill = true)
+    }
+
+    /** 打開 App、回到前景或斷線後，沒連線就自己找電視。 */
+    fun autoSearch() {
+        if (link == Link.Disconnected && !showWizard && !scanning) scan(autoFill = true)
+    }
+
+    private fun fillFound(before: String) {
+        if (link != Link.Disconnected || showWizard) return
+        if (found.isEmpty()) return say("沒找到電視，請確認電視開機且在同一個 Wi-Fi")
+        if (hostChosen) return
+        val pick = autoPick(host, found.map { it.ip })
+        when {
+            pick != null -> {
+                hostChanged(pick)
+                say("自動找到電視 $pick，請按「連線」")
+            }
+            host !in found.map { it.ip } -> say("找到 ${found.size} 台電視，請按 ▼ 選擇")
+            host != before -> say("自動找到電視 $host，請按「連線」")
+        }
+    }
+
+    fun scan(autoFill: Boolean = false) {
         stopScan()
+        val before = host
         found.clear()
         scanning = true
         discovery.start(
             onFound = { tv ->
                 main.post {
-                    if (found.none { it.ip == tv.ip }) found.add(tv)
+                    val index = found.indexOfFirst { it.ip == tv.ip }
+                    if (index < 0) found.add(tv)
+                    else if (found[index].name == UNNAMED_TV) found[index] = tv // 之後查到名字就換上
                     if (host.isBlank()) host = tv.ip
                 }
             },
-            onError = { text -> main.post { scanning = false; say(text) } },
+            onError = { text -> main.post { say(text) } }, // 連接埠掃描還在進行
         )
         scanJob = viewModelScope.launch {
-            delay(10_000)
+            delay(SCAN_MS)
+            scanJob = null // 下面的 stopScan 不能把自己取消掉
             stopScan()
+            if (autoFill) fillFound(before)
         }
     }
 
@@ -539,6 +802,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         scanJob?.cancel()
         discovery.stop()
         scanning = false
+    }
+
+    /** 電視認得這支手機嗎？只開控制連線試一下，電視上不會跳出任何視窗。 */
+    private suspend fun isPaired(target: String): Boolean = withContext(Dispatchers.IO) {
+        val probe = TvRemote(target, identity())
+        try {
+            probe.connect()
+            true
+        } catch (e: NeedPairingException) {
+            false
+        } finally {
+            probe.close()
+        }
+    }
+
+    /** 這台電視以前連成功過。 */
+    private fun pairedBefore(target: String) = prefs.getString("host", "") == target
+
+    /** 進到配對頁時先檢查，已經配對過就不用再配一次。 */
+    fun checkPaired() {
+        val target = cleanHost() ?: return
+        if (pairing != Pairing.Idle) return
+        pairing = Pairing.Working
+        pairingMessage = "檢查這支手機是否已經配對…"
+        pairingJob = viewModelScope.launch {
+            try {
+                if (isPaired(target)) {
+                    pairingDone("這支手機已經配對過，不用再配對")
+                } else {
+                    pairing = Pairing.Idle
+                    pairingMessage = if (pairedBefore(target)) {
+                        "電視已經不認得這支手機（之前的配對失效了），請重新配對一次"
+                    } else {
+                        "這台電視還不認得這支手機。每支手機、電腦、模擬器都要各自配對一次"
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                pairing = Pairing.Idle
+                pairingMessage = "暫時無法檢查配對狀態：${e.message}"
+            }
+        }
+    }
+
+    // 舊的共用名稱配對失效時換一把名稱不重複的金鑰，免得又和別的裝置互相取代
+    @Synchronized
+    private fun renewIdentity() {
+        File(getApplication<Application>().filesDir, "identity.p12").delete()
+        identityCache = null
     }
 
     fun startPairing() {
@@ -549,25 +862,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pairingJob = viewModelScope.launch {
             var session: TvPairing? = null
             try {
-                val alreadyPaired = withContext(Dispatchers.IO) {
-                    val probe = TvRemote(target, identity())
-                    try {
-                        probe.connect()
-                        true
-                    } catch (e: NeedPairingException) {
-                        false
-                    } finally {
-                        probe.close()
-                    }
-                }
-                if (alreadyPaired) {
-                    pairingDone()
+                if (isPaired(target)) {
+                    pairingDone("這支手機已經配對過，不用再配對")
                     return@launch
                 }
                 withContext(Dispatchers.IO) {
+                    val connectedBefore = !prefs.getString("host", "").isNullOrEmpty()
+                    if (connectedBefore && identity().usesSharedName) renewIdentity()
                     val s = TvPairing(target, identity())
                     session = s
-                    s.start()
+                    s.start("tv 控制器 ${Build.MODEL}".take(40))
                 }
                 ensureActive()
                 pairingSession = session
@@ -602,10 +906,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun pairingDone() {
+    private fun pairingDone(text: String = "配對完成！") {
         pairingSession = null
         pairing = Pairing.Done
-        pairingMessage = "配對完成！"
+        pairingMessage = text
+        // 配對好就記住這台電視，還沒按連線就離開也不用重找
+        cleanHost()?.let { prefs.edit().putString("host", it).apply() }
     }
 
     fun cancelPairing() {
@@ -624,6 +930,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         screenMessage = ""
         clearApps() // 換了電視，清單和圖示都不能沿用
         cancelPairing()
+        stopSound()
+        cancelSoundSetup()
+        soundSetup = SoundSetup.Unknown // 換了電視要重新檢查
+        soundSetupMessage = ""
         closeAdb()
     }
 
@@ -631,7 +941,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun onForeground() {
         foreground = true
         foregroundState = true
-        if (wantConnection && link == Link.Disconnected && !showWizard) connect()
+        if (soundOn && soundSession == null && !askSoundInstall) startSoundSession()
+        if (wantConnection && link == Link.Disconnected && !showWizard) connect() else autoSearch()
         restartLive()
     }
 
@@ -639,13 +950,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         foreground = false
         foregroundState = false
         liveJob?.cancel()
+        soundSession?.stop() // 保留 soundOn，回到畫面再接上
+        soundSession = null
+        soundPlaying = false
         stopMacro() // 看不到也停不了的時候，不讓巨集繼續跑
     }
 
     override fun onCleared() {
+        soundSession?.stop()
         discovery.stop()
         remote?.close()
         pairingSession?.close()
         adb?.close()
     }
 }
+
+private const val TV_AUDIO_APK = "tvaudio-debug.apk"

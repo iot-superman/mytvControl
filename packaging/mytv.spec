@@ -12,11 +12,17 @@ MAC = sys.platform == "darwin"
 hidden = collect_submodules("zeroconf") + ["pyaxmlparser.resources.public"]
 data = collect_data_files("pyaxmlparser")
 
+# 桌面版的即時聲音要把小程式裝到電視上；沒先建置的話，打包版會缺這個功能
+TV_AUDIO = ROOT / "Android" / "tvaudio" / "build" / "outputs" / "apk" / "debug" / "tvaudio-debug.apk"
+tv_audio = [(str(TV_AUDIO), ".")] if TV_AUDIO.is_file() else []
+if not tv_audio:
+    print("注意：沒有 tvaudio-debug.apk，打包版無法安裝即時聲音小程式")
+
 # ---------- 桌面版 ----------
 desktop = Analysis(
     [str(ROOT / "desktop" / "tv_gui.py")],
     pathex=[str(ROOT / "common"), str(ROOT / "desktop")],
-    datas=data, hiddenimports=hidden, excludes=["tkinter"],
+    datas=data + tv_audio, hiddenimports=hidden, excludes=["tkinter"],
 )
 desktop_exe = EXE(
     PYZ(desktop.pure), desktop.scripts, [], exclude_binaries=True,

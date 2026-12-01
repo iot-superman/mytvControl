@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
+import secrets
 import threading
 import time
 from pathlib import Path
@@ -32,6 +33,20 @@ REMOTE_KEYS = {
 
 class NeedPairing(TVError):
     pass
+
+
+def client_name(cert: Path) -> str:
+    """沿用現有憑證的名稱；新憑證加亂數，免得兩台電腦同名、配對互相取代。"""
+    if cert.exists():
+        try:
+            from cryptography import x509
+            from cryptography.x509.oid import NameOID
+
+            subject = x509.load_pem_x509_certificate(cert.read_bytes()).subject
+            return str(subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value)
+        except (OSError, ValueError, IndexError):
+            return CLIENT_NAME
+    return f"{CLIENT_NAME}-{secrets.token_hex(3)}"
 
 
 _loop: asyncio.AbstractEventLoop | None = None
@@ -80,7 +95,7 @@ class RemoteTV(MacroRunner):
         if self.remote is None:
             self.cert_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             cert, key = self.cert_dir / "cert.pem", self.cert_dir / "key.pem"
-            self.remote = self.factory(CLIENT_NAME, str(cert), str(key), self.host)
+            self.remote = self.factory(client_name(cert), str(cert), str(key), self.host)
             await self.remote.async_generate_cert_if_missing()
             if key.exists():
                 os.chmod(key, 0o600)

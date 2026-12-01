@@ -22,8 +22,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mytvcontrol.tvcontroller.AppViewModel
 import com.mytvcontrol.tvcontroller.Pairing
+import com.mytvcontrol.tvcontroller.SoundSetup
 
-private val TITLES = listOf("歡迎使用", "找到電視", "和電視配對", "開啟網路偵錯", "確認電視畫面")
+private val TITLES = listOf("歡迎使用", "找到電視", "和電視配對", "開啟網路偵錯", "確認電視畫面", "電視聲音（選用）")
 
 private val GUIDE_ANDROID_TV = listOf(
     "開啟「設定」" to "按遙控器的設定鍵，或首頁右上角的齒輪。",
@@ -42,10 +43,12 @@ fun SetupScreen(model: AppViewModel) {
     val step = model.wizardStep.coerceIn(0, TITLES.lastIndex)
     fun go(target: Int) {
         model.stopScan()
+        model.cancelSoundSetup()
         if (step == 2) { if (model.pairing != Pairing.Done) model.cancelPairing() }
         model.wizardStep = target
     }
     BackHandler { if (step > 0) go(step - 1) else model.closeWizard(false) }
+    var pairSkipped by rememberSaveable { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().imePadding().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -58,9 +61,10 @@ fun SetupScreen(model: AppViewModel) {
             when (step) {
                 0 -> Welcome()
                 1 -> FindStep(model)
-                2 -> PairStep(model)
+                2 -> PairStep(model, onSkip = { pairSkipped = true; go(3) })
                 3 -> GuideStep()
-                else -> ScreenStep(model)
+                4 -> ScreenStep(model)
+                else -> SoundStep(model)
             }
         }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -68,14 +72,11 @@ fun SetupScreen(model: AppViewModel) {
             val last = step == TITLES.lastIndex
             val canNext = when (step) {
                 1 -> model.host.isNotBlank()
+                2 -> model.pairing == Pairing.Done || pairSkipped
                 else -> true
             }
             Button(onClick = { if (last) model.closeWizard(true) else go(step + 1) }, enabled = canNext) {
-                Text(when {
-                    last -> "完成並連線"
-                    step == 2 && model.pairing != Pairing.Done -> "略過配對 ▶"
-                    else -> "下一步 ▶"
-                })
+                Text(if (last) "完成並連線" else "下一步 ▶")
             }
         }
     }
@@ -114,22 +115,31 @@ private fun FindStep(model: AppViewModel) {
         FilledTonalButton(onClick = { model.scan() }, enabled = !model.scanning) { Text("🔍 重新搜尋") }
     }
     for (tv in model.found) {
-        Card(onClick = { model.hostChanged(tv.ip) }, modifier = Modifier.fillMaxWidth()) {
+        Card(onClick = { model.chooseHost(tv.ip) }, modifier = Modifier.fillMaxWidth()) {
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(selected = model.host == tv.ip, onClick = { model.hostChanged(tv.ip) })
+                RadioButton(selected = model.host == tv.ip, onClick = { model.chooseHost(tv.ip) })
                 Column { Text(tv.name, fontWeight = FontWeight.Bold); Text(tv.ip) }
             }
         }
     }
-    OutlinedTextField(model.host, model::hostChanged, label = { Text("電視 IP（找不到時自己輸入）") },
+    OutlinedTextField(model.host, model::chooseHost, label = { Text("電視 IP（找不到時自己輸入）") },
         singleLine = true, modifier = Modifier.fillMaxWidth(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
     Text("電視 IP 可在電視的「設定 → 網路」或路由器管理頁面查到。", style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
-private fun PairStep(model: AppViewModel) {
+private fun PairStep(model: AppViewModel, onSkip: () -> Unit) {
     var code by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(model.host) { model.checkPaired() }
+    if (model.pairing == Pairing.Done) {
+        // 配對好了就不再顯示配對碼欄位，避免看起來還要再配一次
+        Text("電視 ${model.host}")
+        Text("✅ ${model.pairingMessage}", style = MaterialTheme.typography.titleMedium)
+        Text("按「下一步」繼續。")
+        SkipPairing(enabled = false, onSkip) // 配對好了就沒有略過的必要
+        return
+    }
     Text("電視 ${model.host}。按「開始配對」，電視會顯示 6 碼配對碼。配對一次即可。")
     Button(onClick = { code = ""; model.startPairing() },
         enabled = model.pairing == Pairing.Idle) { Text("開始配對") }
@@ -144,9 +154,16 @@ private fun PairStep(model: AppViewModel) {
     Button(onClick = { model.submitCode(code) },
         enabled = model.pairing == Pairing.WaitingCode && code.length == 6) { Text("確認配對碼") }
     if (model.pairing == Pairing.Working) CircularProgressIndicator()
-    if (model.pairingMessage.isNotEmpty()) {
-        Text((if (model.pairing == Pairing.Done) "✅ " else "") + model.pairingMessage)
-    }
+    if (model.pairingMessage.isNotEmpty()) Text(model.pairingMessage)
+    SkipPairing(enabled = true, onSkip)
+}
+
+/** 位置和電腦版一致：配對頁的狀態訊息下方。 */
+@Composable
+private fun SkipPairing(enabled: Boolean, onSkip: () -> Unit) {
+    OutlinedButton(onClick = onSkip, enabled = enabled, modifier = Modifier.padding(top = 8.dp)) { Text("略過配對 ▶") }
+    Text("不配對就只能用 ADB 模式，下一步要開啟網路偵錯。", color = Color.Gray,
+        style = MaterialTheme.typography.bodySmall)
 }
 
 @Composable
@@ -175,4 +192,26 @@ private fun ScreenStep(model: AppViewModel) {
     }
     if (model.screenVerified) Text("✅ 成功抓到電視畫面！")
     else if (model.screenMessage.isNotEmpty()) Text(model.screenMessage)
+}
+
+@Composable
+private fun SoundStep(model: AppViewModel) {
+    // 上一步確認過 ADB 才自動檢查，免得一翻到這頁電視就跳授權視窗
+    LaunchedEffect(Unit) {
+        if (model.screenVerified && model.soundSetup == SoundSetup.Unknown) model.checkSoundSender()
+    }
+    Text("想在手機聽電視聲音才需要，可以直接按「完成並連線」略過。電視要 Android 10 以上，並完成上一步。")
+    Text("會在電視安裝「tv 聲音傳送」（很小）。它只擷取正在播放的聲音，不使用麥克風，聲音只透過 ADB 傳出。" +
+        "測試時要在電視上用遙控器按「允許」；正在播放的節目請保持有聲音。",
+        style = MaterialTheme.typography.bodySmall)
+    val state = model.soundSetup
+    val idle = !model.soundSetupBusy
+    val ready = state == SoundSetup.Ready || state == SoundSetup.Verified
+    OutlinedButton(onClick = { model.checkSoundSender() }, enabled = idle) { Text("🔄 檢查電視") }
+    Button(onClick = { model.installSoundSender() }, enabled = idle && !ready) {
+        Text(if (state == SoundSetup.Outdated) "⬆ 更新電視上的版本" else "⬇ 安裝到電視")
+    }
+    Button(onClick = { model.testSound() }, enabled = idle && ready) { Text("🔊 測試聲音") }
+    if (model.soundSetupBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+    if (model.soundSetupMessage.isNotEmpty()) Text(model.soundSetupMessage)
 }

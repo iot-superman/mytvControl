@@ -1,6 +1,7 @@
 package com.mytvcontrol.tvcontroller.core
 
 import java.io.IOException
+import java.security.MessageDigest
 import java.security.interfaces.RSAPublicKey
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -12,6 +13,18 @@ class TvException(message: String) : Exception(message)
 
 /** 電視不認得這支手機，需要配對。 */
 class NeedPairingException : Exception("需要配對")
+
+/**
+ * 電視不認得憑證時會回 TLS 警示（certificate_unknown、unknown_ca…）。
+ * 網路中斷在 Android 上也可能是 SSLException，不能一起當成沒配對。
+ */
+internal fun isCertificateRejected(error: Throwable?): Boolean =
+    generateSequence(error) { it.cause }.take(8).any {
+        it is SSLException && CERTIFICATE_ALERT.containsMatchIn(it.message.orEmpty())
+    }
+
+private val CERTIFICATE_ALERT = Regex("certificate|unknown.?ca", RegexOption.IGNORE_CASE)
+private const val SECURE_FAILED = "和電視的安全連線中斷，請再試一次"
 
 private const val IDLE_TIMEOUT_MS = 16_000 // 電視每 5 秒會 ping 一次
 
@@ -29,6 +42,9 @@ class TvRemote(
         private set
     @Volatile var currentApp = ""
         private set
+    /** 電視憑證的 SHA-256。IP 換了以後靠它認出是不是同一台。 */
+    @Volatile var serverFingerprint = ""
+        private set
     @Volatile private var closedByUser = false
     @Volatile private var imeCounter = 0
     @Volatile private var fieldCounter = 0
@@ -41,12 +57,17 @@ class TvRemote(
         val s = try {
             identity.connect(host, port, timeoutMs)
         } catch (e: SSLException) {
-            throw NeedPairingException()
+            if (isCertificateRejected(e)) throw NeedPairingException()
+            throw TvException(SECURE_FAILED)
         } catch (e: IOException) {
             throw TvException("連不到電視 $host，請確認電視開機且在同一個 Wi-Fi")
         }
         socket = s
         s.soTimeout = IDLE_TIMEOUT_MS
+        serverFingerprint = runCatching {
+            MessageDigest.getInstance("SHA-256").digest(s.session.peerCertificates[0].encoded)
+                .joinToString("") { "%02x".format(it) }
+        }.getOrDefault("")
         thread(name = "tv-remote", isDaemon = true) {
             var reason = "連線中斷"
             try {
@@ -68,7 +89,8 @@ class TvRemote(
         if (!connected) {
             close()
             // TLS 1.3 要到讀資料時才會知道憑證被拒絕
-            if (failure is SSLException) throw NeedPairingException()
+            if (isCertificateRejected(failure)) throw NeedPairingException()
+            if (failure is SSLException) throw TvException(SECURE_FAILED)
             throw TvException(if (answered) "電視中斷了連線：${failure?.message}" else "電視沒有回應")
         }
     }

@@ -7,13 +7,16 @@ import asyncio
 import base64
 import io
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import traceback
+from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -28,6 +31,8 @@ for folder in ("common", "desktop", "phone", "phone/web"):
 
 import agent
 import app_icons
+import audio
+import audio_player
 import discover
 import macros
 import setup_wizard
@@ -35,6 +40,7 @@ import remote_tv
 import screen
 import tv
 import tv_gui
+import video
 
 import aiohttp
 from aiohttp import web
@@ -138,11 +144,30 @@ class FakeIconLoader:
         return "直播 App", bytes(data)
 
 
+class FakeVideo:
+    """代替即時影像串流，讓測試自己決定何時送畫面或出錯。"""
+
+    made: list = []
+
+    def __init__(self, adb, on_frame, on_error):
+        self.adb, self.on_frame, self.on_error = adb, on_frame, on_error
+        self.running = False
+        FakeVideo.made.append(self)
+
+    def start(self):
+        self.running = True
+
+    def stop(self, wait=0):
+        self.running = False
+
+
 def new_window():
     settings = QSettings(str(tmp / "settings.ini"), QSettings.IniFormat)
     w = tv_gui.MainWindow(settings, macro_path=tmp / "macros.json",
                           icon_cache=tmp / "icons")
     w.icon_loader = FakeIconLoader
+    w.video_factory = FakeVideo
+    w.realtime.setChecked(False)  # 多數測試看的是定時截圖；即時影像另外測
     w.mode.setCurrentIndex(w.mode.findData("adb"))
     return w
 
@@ -154,6 +179,300 @@ def connected_window():
     wait_until(lambda: w.tv is not None and w.screen.png and not w.shot_busy)
     reset()
     return w
+
+
+def encoded_video(count=6, size=(64, 48)) -> bytes:
+    """用 PyAV 做一小段真的 H.264 Annex B 串流（和 screenrecord 一樣沒有外層容器）。"""
+    import av
+
+    codec = av.CodecContext.create("libx264", "w")
+    codec.width, codec.height = size
+    codec.pix_fmt, codec.time_base = "yuv420p", Fraction(1, 25)
+    codec.options = {"tune": "zerolatency", "preset": "ultrafast"}
+    data = bytearray()
+    for n in range(count):
+        frame = av.VideoFrame(*size, "rgb24")
+        plane = frame.planes[0]
+        plane.update(bytes([200, 40, 40]) * (plane.buffer_size // 3)
+                     + bytes(plane.buffer_size % 3))
+        frame = frame.reformat(format="yuv420p")
+        frame.pts = n
+        for packet in codec.encode(frame):
+            data += bytes(packet)
+    for packet in codec.encode(None):
+        data += bytes(packet)
+    return bytes(data)
+
+
+def test_video_split_and_decode():
+    data = encoded_video()
+    whole = video.NalSplitter()
+    expected = whole.feed(data) + whole.flush()
+    for step in (1, 2, 3, 7, 1000):  # 起始碼被切在任何位置，結果都要一樣
+        splitter, nals = video.NalSplitter(), []
+        for i in range(0, len(data), step):
+            nals += splitter.feed(data[i:i + step])
+        assert nals + splitter.flush() == expected, step
+    decoder, frames = video.H264Decoder(), []
+    for nal in expected:
+        frames += decoder.decode(nal)
+    # 送進幾張就要立刻出幾張，解碼器不能扣住畫面
+    assert len(frames) == 6, len(frames)
+    width, height, rgb = frames[-1]
+    assert (width, height, len(rgb)) == (64, 48, 64 * 48 * 3)
+    assert rgb[0] > 150 and rgb[1] < 90, rgb[:3]
+    # 寬度需要對齊補位時，每一行也要正確
+    odd = video.H264Decoder()
+    splitter = video.NalSplitter()
+    data = encoded_video(1, (66, 48))
+    shown = [f for nal in splitter.feed(data) + splitter.flush() for f in odd.decode(nal)]
+    assert len(shown) == 1 and len(shown[0][2]) == 66 * 48 * 3
+
+
+def test_video_stream():
+    clip = tmp / "clip.h264"
+    clip.write_bytes(encoded_video())
+    # 送完畫面後停住不動：最後一格也要顯示出來
+    script = ("import sys,time; sys.stdout.buffer.write(open(sys.argv[1],'rb').read());"
+              "sys.stdout.flush(); time.sleep(30)")
+    frames, errors = [], []
+    fake_tv = SimpleNamespace(adb="adb", serial="192.0.2.1:5555")
+    stream = video.VideoStream(fake_tv, lambda *f: frames.append(f), errors.append)
+    assert stream.command[:4] == ["adb", "-s", "192.0.2.1:5555", "exec-out"]
+    assert "screenrecord --output-format=h264" in stream.command[4]
+    stream.command = [sys.executable, "-c", script, str(clip)]
+    stream.start()
+    wait_until(lambda: len(frames) == 6)
+    process = stream.process
+    stream.stop(wait=5)
+    assert not stream.thread.is_alive() and process.poll() is not None and not errors
+    # 電視沒送影像（例如不支援 screenrecord）要回報，不能一直重開
+    stream = video.VideoStream(fake_tv, lambda *f: None, errors.append)
+    stream.command = [sys.executable, "-c", "pass"]
+    stream.start()
+    wait_until(lambda: errors)
+    stream.thread.join(5)
+    assert errors == ["電視沒有送出影像"] and not stream.thread.is_alive()
+
+
+def test_gui_live_video():
+    FakeVideo.made.clear()
+    w = connected_window()
+    w.show()
+    w.realtime.click()  # 使用者打開即時影像
+    stream = FakeVideo.made[-1]
+    assert w.video is stream and stream.running and stream.adb is w.adb
+    assert not w.refresh_timer.isActive()
+    assert not w.shot_btn.isEnabled() and not w.interval.isEnabled()
+    stream.on_frame(4, 2, bytes([10, 200, 30]) * 8)
+    wait_until(lambda: w.screen.original.width() == 4)
+    assert w.save_btn.isEnabled() and w.screen.png_bytes().startswith(tv.PNG_MAGIC)
+    reset()
+    w.send_key("up")  # 即時影像播放中，按鍵後不用另外抓圖
+    wait_until(lambda: w.pending_keys == 0)
+    assert not w.soon_timer.isActive() and "screencap" not in str(calls())
+    # 關掉自動更新就停止
+    w.auto.click()
+    assert w.video is None and not stream.running and not w.refresh_timer.isActive()
+    w.auto.click()
+    second = FakeVideo.made[-1]
+    assert second is not stream and second.running
+    # 舊串流晚到的畫面和錯誤都不理會
+    stream.on_frame(8, 2, bytes(48))
+    stream.on_error("舊的錯誤")
+    app.processEvents()
+    assert w.screen.original.width() == 4 and w.video is second
+    # 出錯就改用定時截圖
+    second.on_error("電視沒有送出影像")
+    wait_until(lambda: w.video is None and w.screen.png and not w.shot_busy)
+    assert not second.running and w.refresh_timer.isActive() and w.shot_btn.isEnabled()
+    assert "即時影像中斷" in w.logbox.toPlainText() and w.auto.isChecked()
+    count = len(FakeVideo.made)
+    w._sync_screen()
+    assert len(FakeVideo.made) == count, "失敗後不能自己一直重試"
+    w.realtime.click()
+    w.realtime.click()  # 使用者重新勾選才再試
+    assert w.video is FakeVideo.made[-1] and len(FakeVideo.made) == count + 1
+    current = w.video
+    w.toggle_connection()
+    wait_until(lambda: not w.tasks)
+    assert w.video is None and not current.running and not w.screen.has_image
+    w.close()
+
+
+def test_gui_refresh_after_key():
+    w = connected_window()
+    w.interval.setValue(60)
+    w.send_key("up")
+    wait_until(lambda: w.soon_timer.isActive())
+    reset()
+    wait_until(lambda: "screencap" in str(calls()) and not w.shot_busy)
+    w.close()
+
+
+class FakeSound:
+    made: list = []
+
+    def __init__(self, adb, on_status, on_start, on_data, on_error):
+        self.adb, self.on_status, self.on_start = adb, on_status, on_start
+        self.on_data, self.on_error = on_data, on_error
+        self.running = False
+        FakeSound.made.append(self)
+
+    def start(self):
+        self.running = True
+
+    def stop(self, wait=0):
+        self.running = False
+
+
+class FakePlayer:
+    def __init__(self, rate, parent):
+        self.rate, self.data, self.closed = rate, b"", False
+
+    def write(self, chunk):
+        self.data += chunk
+
+    def close(self):
+        self.closed = True
+
+
+class FakeAudioTV:
+    """扮演 adb forward：真的開一個本機連接埠，內容由測試決定。"""
+
+    def __init__(self, replies):
+        self.replies = replies  # 每次連線要送的位元組
+        self.commands = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        for reply, hold in self.replies:
+            connection, _ = self.listener.accept()
+            for i in range(0, len(reply), 7):  # 故意切得很碎
+                connection.sendall(reply[i:i + 7])
+                time.sleep(0.002)
+            if hold:
+                connection.recv(1)  # 等對方關閉
+            connection.close()
+
+    def _device(self, *args, timeout=15):
+        self.commands.append(args)
+        return f"{self.listener.getsockname()[1]}\n".encode() if args[1] == "tcp:0" else b""
+
+    def shell(self, *args, timeout=15):
+        self.commands.append(args)
+        return ""
+
+
+def test_audio_stream():
+    pcm = bytes(range(256)) * 4
+    header = b"MTA1" + (48000).to_bytes(4, "big")
+    # 第一次沒人在聽（直接關掉）-> 打開電視小程式 -> 第二次收到聲音
+    fake_tv = FakeAudioTV([(b"", False), (header + pcm, True)])
+    got, rates, statuses, errors = [], [], [], []
+    stream = audio.AudioStream(fake_tv, statuses.append, rates.append, got.append, errors.append)
+    stream.start()
+    wait_until(lambda: len(b"".join(got)) == len(pcm))
+    assert b"".join(got) == pcm and all(len(c) % 4 == 0 for c in got)
+    assert rates == [48000] and len(statuses) == 1 and not errors
+    assert ("am", "start", "-n", audio.ACTIVITY) in fake_tv.commands
+    stream.stop(wait=5)
+    assert not stream.thread.is_alive() and not errors
+    assert fake_tv.commands[-1][:2] == ("forward", "--remove")
+    # 電視停止傳送、格式不對，都要回報
+    for reply, message in ((header + pcm, "電視停止傳送聲音"), (b"HTTP/1.1", "格式不符")):
+        errors = []
+        stream = audio.AudioStream(FakeAudioTV([(reply, False)]), lambda m: None,
+                                   lambda r: None, lambda d: None, errors.append)
+        stream.start()
+        wait_until(lambda: errors)
+        assert message in errors[0], errors
+        stream.thread.join(5)
+
+
+def test_audio_version_and_full():
+    def tv_with(output):
+        return SimpleNamespace(shell=lambda *a: output)
+
+    assert audio.installed(tv_with("    versionCode=2 minSdk=29 targetSdk=34\n"))
+    assert not audio.installed(tv_with("    versionCode=1 minSdk=29 targetSdk=34\n"))  # 舊版要更新
+    assert not audio.installed(tv_with(""))
+    gradle = (ROOT / "Android/tvaudio/build.gradle.kts").read_text(encoding="utf-8")
+    kotlin = (ROOT / "Android/app/src/main/java/com/mytvcontrol/tvcontroller/core/TvAudio.kt"
+              ).read_text(encoding="utf-8")
+    assert f"versionCode = {audio.REQUIRED_VERSION}\n" in gradle  # 三邊版本要一致
+    assert f"AUDIO_REQUIRED_VERSION = {audio.REQUIRED_VERSION}\n" in kotlin
+    errors = []
+    full = FakeAudioTV([(b"MTAF" + (4).to_bytes(4, "big"), False)])
+    stream = audio.AudioStream(full, lambda m: None, lambda r: None, lambda d: None, errors.append)
+    stream.start()
+    wait_until(lambda: errors)
+    stream.thread.join(5)
+    assert "4 台" in errors[0], errors
+    assert not any(c[:1] == ("am",) for c in full.commands), "滿了不用打開電視上的小程式"
+
+
+def test_audio_backlog():
+    backlog = audio_player.Backlog(16)
+    backlog.add(bytes(range(12)))
+    assert backlog.take(7) == bytes(range(4))  # 只取完整的取樣點
+    backlog.add(bytes(range(100, 120)))
+    # 超過上限丟掉舊的，而且不能切在取樣點中間
+    assert backlog.take(100) == bytes(range(104, 120))
+    assert backlog.take(100) == b""
+
+
+def test_gui_live_sound():
+    FakeSound.made.clear()
+    saved = audio.installed, audio.install
+    state = {"installed": False, "installs": 0}
+
+    def install(adb):
+        state["installs"] += 1
+        state["installed"] = True
+
+    audio.installed, audio.install = lambda adb: state["installed"], install
+    try:
+        w = connected_window()
+        w.sound_factory, w.player_factory = FakeSound, FakePlayer
+        assert w.sound_box.isEnabled() and not w.sound_box.isChecked()
+        w.ask_install = lambda: False  # 不同意安裝就什麼都不裝
+        w.sound_box.click()
+        wait_until(lambda: not w.sound_box.isChecked() and not w.tasks)
+        assert state["installs"] == 0 and not FakeSound.made
+        w.ask_install = lambda: True
+        w.sound_box.click()
+        wait_until(lambda: w.sound is not None)
+        stream = FakeSound.made[-1]
+        assert state["installs"] == 1 and stream.running and stream.adb is w.adb
+        stream.on_status("請看電視畫面")
+        stream.on_start(48000)
+        wait_until(lambda: w.player is not None)
+        player = w.player
+        stream.on_data(b"abcd")
+        wait_until(lambda: player.data == b"abcd")
+        assert "請看電視畫面" in w.logbox.toPlainText()
+        w.sound_box.click()
+        assert w.sound is None and not stream.running and player.closed
+        stream.on_data(b"late")  # 舊串流晚到的資料不理會
+        app.processEvents()
+        assert player.data == b"abcd"
+        w.sound_box.click()  # 已安裝就不再問
+        wait_until(lambda: w.sound is not None)
+        assert state["installs"] == 1
+        FakeSound.made[-1].on_error("電視停止傳送聲音")
+        wait_until(lambda: not w.sound_box.isChecked())
+        assert w.sound is None and "即時聲音停止" in w.logbox.toPlainText()
+        w.sound_box.click()
+        wait_until(lambda: w.sound is not None)
+        current = w.sound
+        w.toggle_connection()
+        wait_until(lambda: not w.tasks)
+        assert w.sound is None and not current.running and not w.sound_box.isChecked()
+        w.close()
+    finally:
+        audio.installed, audio.install = saved
 
 
 # ---------- 核心 ----------
@@ -819,15 +1138,67 @@ def test_wizard_full_flow():
     page.run_test()
     wait_until(lambda: page.verified_host == "192.0.2.20")
     idle(w)
-    z.next()
-    assert "✅ 已完成" in z.currentPage().summary.text()
-    assert "✅ 已確認" in z.currentPage().summary.text()
+    saved = audio.installed_version, audio.install
+    tv_version = {"value": None, "installs": 0}
+
+    def install(adb):
+        tv_version["value"], tv_version["installs"] = audio.REQUIRED_VERSION, tv_version["installs"] + 1
+
+    audio.installed_version, audio.install = lambda adb: tv_version["value"], install
+    try:
+        w.sound_factory = ProbeSound
+        z.next()  # 電視聲音：ADB 確認過，進來就自動檢查
+        sound = z.sound
+        assert z.currentPage() is sound and sound.isComplete()  # 可以直接略過
+        wait_until(lambda: "還沒安裝" in sound.status.text())
+        assert sound.install.isEnabled() and not sound.test.isEnabled()
+        assert tv_version["installs"] == 0, "沒按按鈕不能自己安裝"
+        sound.install.click()
+        wait_until(lambda: "安裝完成" in sound.status.text())
+        assert tv_version["installs"] == 1 and sound.test.isEnabled() and not sound.install.isEnabled()
+        ProbeSound.level = 0
+        sound.test.click()
+        wait_until(lambda: "靜音" in sound.status.text())
+        ProbeSound.level = 3000
+        sound.test.click()
+        wait_until(lambda: "成功收到電視聲音" in sound.status.text())
+        assert sound.verified_host == "192.0.2.20" and not ProbeSound.last.running
+        idle(w)
+        z.next()
+        assert "✅ 已完成" in z.currentPage().summary.text()
+        assert "電視畫面（ADB）：✅" in z.currentPage().summary.text()
+        assert "電視聲音：✅" in z.currentPage().summary.text()
+    finally:
+        audio.installed_version, audio.install = saved
     z.accept()
     wait_until(lambda: w.tv is not None and w.adb is not None and not w.shot_busy)
     assert w.wizard is None and w.host.text() == "192.0.2.20"
     assert w.mode.currentData() == "remote" and not w.should_show_wizard()
     assert not w.wizard_btn.isEnabled()
     w.close()
+
+
+def test_wizard_can_always_be_closed():
+    for how in ("button", "window", "escape"):
+        w = wizard_window()
+        w.show()
+        w.open_wizard()
+        z = w.wizard
+        cancel = z.button(setup_wizard.QWizard.CancelButton)
+        assert not z.testOption(setup_wizard.QWizard.NoCancelButton)  # macOS 預設是開的
+        assert cancel.isVisible() and cancel.text() == "稍後再說"
+        assert z.windowFlags() & Qt.WindowCloseButtonHint and z.windowFlags() & Qt.WindowTitleHint
+        assert z.windowModality() == Qt.ApplicationModal  # WindowModal 在 macOS 沒有標題列
+        z.next()  # 搜尋進行中也要關得掉
+        if how == "button":
+            cancel.click()
+        elif how == "window":
+            z.close()
+        else:
+            QTest.keyClick(z, Qt.Key_Escape)
+        wait_until(lambda: w.wizard is None and not w.tasks)
+        assert w.tv is None, how
+        w.close()
 
 
 def test_wizard_pair_errors_and_cancel():
@@ -848,8 +1219,11 @@ def test_wizard_pair_errors_and_cancel():
     pair.submit_code()
     wait_until(lambda: "配對碼不正確" in pair.status.text())
     assert not pair.isComplete() and pair.start_button.isEnabled() and pair.pairing is None
-    pair.skip.setChecked(True)
-    assert pair.isComplete()
+    assert pair.skip.isEnabled() and pair.skip.isVisibleTo(pair)
+    pair.skip.click()  # 一按就到下一步
+    assert z.currentPage() is not pair and z.currentId() > z.pageIds()[2] and pair.isComplete()
+    z.back()
+    assert z.currentPage() is pair and pair.start_button.isEnabled()
     pair.start()
     wait_until(lambda: pair.pairing is not None)
     state["sent"].clear()
@@ -857,6 +1231,44 @@ def test_wizard_pair_errors_and_cancel():
     idle(w)
     assert "disconnect" in state["sent"] and w.tv is None and w.wizard is None
     assert w.host.text() == "" and not w.should_show_wizard()
+    w.close()
+
+
+def test_wizard_skip_while_pairing():
+    state = {}
+    w = wizard_window(state)
+    gate = threading.Event()
+    real = w.backends["remote"]
+
+    def slow_backend(host):
+        t = real(host)
+        connect = t.connect
+
+        def slow_connect():
+            gate.wait(5)
+            return connect()
+
+        t.connect = slow_connect
+        return t
+
+    w.backends["remote"] = slow_backend
+    w.open_wizard()
+    z = w.wizard
+    z.next()
+    wait_until(lambda: z.find.isComplete() and not w.tasks)
+    z.next()
+    pair = z.pair
+    pair.start()  # 還在連線
+    pair.skip.click()
+    skipped_to = z.currentPage()
+    assert skipped_to is not pair
+    gate.set()
+    idle(w)  # 晚回來的結果不能改畫面、不能繼續配對
+    assert z.currentPage() is skipped_to and pair.pairing is None and pair.paired_host is None
+    assert not pair.code.isEnabled() and pair.start_button.isEnabled() and "已略過" in pair.status.text()
+    assert "disconnect" in state["sent"]
+    z.reject()
+    idle(w)
     w.close()
 
 
@@ -876,6 +1288,77 @@ def test_wizard_closed_while_working():
     idle(w)  # 精靈關掉後才回來的結果不能讓程式出錯
     assert w.wizard is None
     w.close()
+
+
+class ProbeSound:
+    """精靈測試聲音用：一啟動就送出固定音量的資料。level 為 None 時停在等同意。"""
+
+    level: int | None = 3000
+    last = None
+
+    def __init__(self, adb, on_status, on_start, on_data, on_error):
+        self.callbacks = on_status, on_start, on_data
+        self.running = False
+        ProbeSound.last = self
+
+    def start(self):
+        on_status, on_start, on_data = self.callbacks
+        self.running = True
+        if self.level is None:
+            on_status("請看電視畫面，按允許")
+            return
+        on_start(8000)
+        on_data(self.level.to_bytes(2, "little", signed=True) * 8000 * 4)
+
+    def stop(self, wait=0):
+        self.running = False
+
+
+def test_wizard_sound_cancel_and_old_version():
+    saved = audio.installed_version
+    audio.installed_version = lambda adb: audio.REQUIRED_VERSION - 1
+    w = wizard_window()
+    try:
+        w.sound_factory = ProbeSound
+        w.open_wizard()
+        z = w.wizard
+        sound = z.sound
+        while z.currentPage() is not sound:  # 直接翻到聲音頁，ADB 還沒確認
+            if z.currentPage() is z.find:
+                wait_until(lambda: z.find.isComplete() and not w.tasks)
+            if z.currentPage() is z.pair:
+                z.pair.skip.click()
+                continue
+            z.next()
+        idle(w)
+        assert sound.status.text() == "", "ADB 沒確認過就不要自己連電視"
+        sound.check.click()
+        wait_until(lambda: "舊版" in sound.status.text())
+        assert "更新" in sound.install.text() and not sound.test.isEnabled()
+        audio.installed_version = lambda adb: audio.REQUIRED_VERSION
+        sound.check.click()
+        wait_until(lambda: sound.test.isEnabled())
+        ProbeSound.level = None  # 一直等不到電視同意
+        sound.test.click()
+        wait_until(lambda: "請看電視畫面" in sound.status.text())
+        stream = ProbeSound.last
+        z.next()  # 不等了，按下一步略過
+        wait_until(lambda: not w.tasks)
+        assert not stream.running and sound.verified_host is None
+        assert "電視聲音：— 已略過" in z.currentPage().summary.text()
+        z.back()
+        sound.check.click()
+        wait_until(lambda: sound.test.isEnabled())
+        sound.test.click()
+        wait_until(lambda: "請看電視畫面" in sound.status.text())
+        stream = ProbeSound.last
+        z.reject()  # 測試中直接關掉精靈
+        wait_until(lambda: not w.tasks and not stream.running)
+        assert w.wizard is None
+    finally:
+        audio.installed_version = saved
+        ProbeSound.level = 3000
+        w.close()
 
 
 def test_adb_lookup_and_choose():

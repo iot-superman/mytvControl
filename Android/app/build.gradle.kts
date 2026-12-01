@@ -52,6 +52,19 @@ android {
 
 kotlin { jvmToolchain(21); compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
+// 即時聲音要裝到電視上的小程式，建置時放進 App 的 assets
+val tvAudioAssets = layout.buildDirectory.dir("generated/tvaudio")
+val copyTvAudio = tasks.register<Copy>("copyTvAudio") {
+    dependsOn(":tvaudio:assembleDebug") // 只裝到自己的電視，debug 簽章就夠
+    from(rootProject.file("tvaudio/build/outputs/apk/debug/tvaudio-debug.apk"))
+    into(tvAudioAssets)
+}
+android.sourceSets.getByName("main").assets.srcDir(tvAudioAssets)
+tasks.configureEach {
+    // 會讀 assets 的工作都要等複製完成
+    if (name == "preBuild" || name.contains("lint", ignoreCase = true)) dependsOn(copyTvAudio)
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
     implementation(composeBom)

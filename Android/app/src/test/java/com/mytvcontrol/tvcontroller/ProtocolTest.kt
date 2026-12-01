@@ -1,5 +1,9 @@
 package com.mytvcontrol.tvcontroller
 
+import java.io.IOException
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLProtocolException
 import com.mytvcontrol.tvcontroller.core.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -63,6 +67,45 @@ class ProtocolTest {
         assertEquals("1dbde52f9a09b863b4fa27f527d9eeea1828a21ee03d0bfc2dc2f96acbf87cca", hex(PairingMessages.secretHash(client, server, "1DBEEF")!!))
         assertNull(PairingMessages.secretHash(client, server, "1CBEEF"))
         for (bad in listOf("", "12345", "1234567", "GGGGGG")) assertNull(PairingMessages.secretHash(client, server, bad))
+    }
+
+    @Test fun onlyCertificateAlertsMeanUnpaired() {
+        // 模擬器（Conscrypt）和 JVM 對同一種拒絕的訊息
+        assertTrue(isCertificateRejected(SSLProtocolException(
+            "Read error: Failure in SSL library: SSLV3_ALERT_CERTIFICATE_UNKNOWN")))
+        assertTrue(isCertificateRejected(SSLHandshakeException("Received fatal alert: certificate_unknown")))
+        assertTrue(isCertificateRejected(SSLHandshakeException("handshake").apply {
+            initCause(SSLException("TLSV1_ALERT_UNKNOWN_CA"))
+        }))
+        // 網路中斷不是沒配對
+        assertFalse(isCertificateRejected(SSLException("Read error: I/O error, Software caused connection abort")))
+        assertFalse(isCertificateRejected(SSLHandshakeException("Connection reset by peer")))
+        assertFalse(isCertificateRejected(IOException("certificate")))
+        assertFalse(isCertificateRejected(null))
+    }
+
+    @Test fun everyInstallGetsItsOwnCertificateName() {
+        val first = Identity.generate()
+        val second = Identity.generate()
+        assertNotEquals(first.certificate.subjectX500Principal, second.certificate.subjectX500Principal)
+        assertFalse(first.usesSharedName)
+        assertTrue(Identity.generate(Identity.SHARED_NAME).usesSharedName)
+    }
+
+    @Test fun subnetScanCoversNeighboursOnly() {
+        val hosts = subnetHosts("192.168.1.23")
+        assertEquals(253, hosts.size)
+        assertTrue("192.168.1.1" in hosts && "192.168.1.254" in hosts)
+        assertFalse("192.168.1.23" in hosts)
+        assertTrue(subnetHosts("fe80::1").isEmpty())
+    }
+
+    @Test fun autoPickOnlyWhenUnambiguous() {
+        assertEquals("10.0.0.5", autoPick("10.0.0.9", listOf("10.0.0.5")))   // IP 跳號
+        assertEquals("10.0.0.5", autoPick("", listOf("10.0.0.5")))
+        assertNull(autoPick("10.0.0.5", listOf("10.0.0.5", "10.0.0.6")))     // 目前的還在
+        assertNull(autoPick("10.0.0.9", listOf("10.0.0.5", "10.0.0.6")))     // 多台讓使用者選
+        assertNull(autoPick("10.0.0.9", emptyList()))
     }
 
     @Test fun framing() {
@@ -132,5 +175,68 @@ class ProtocolTest {
             Macro("a", steps = "down*50", repeat = 99))) {
             assertThrows(TvException::class.java) { bad.validated(0) }
         }
+    }
+
+    @Test
+    fun audioHeaderAndFormat() {
+        fun input(vararg parts: ByteArray) = parts.fold(ByteArray(0)) { a, b -> a + b }.inputStream()
+        val rate = byteArrayOf(0, 0, 0xBB.toByte(), 0x80.toByte()) // 48000
+        assertEquals(48000, readAudioRate(input("MTA1".toByteArray(), rate)))
+        assertNull(readAudioRate(input())) // 電視沒在傳送
+        assertNull(readAudioRate(input("MTA1".toByteArray())))
+        assertThrows(TvException::class.java) { readAudioRate(input("HTTP/1.1".toByteArray())) }
+        assertThrows(TvException::class.java) { readAudioRate(input("MTA1".toByteArray(), ByteArray(4))) }
+    }
+
+    @Test
+    fun audioSenderVersionAndFullReply() {
+        assertTrue(audioUpToDate("    versionCode=2 minSdk=29 targetSdk=34"))
+        assertTrue(audioUpToDate("versionCode=10 minSdk=29"))
+        assertFalse(audioUpToDate("    versionCode=1 minSdk=29 targetSdk=34")) // 舊版要更新
+        assertFalse(audioUpToDate("")) // 沒安裝
+        val full = "MTAF".toByteArray() + byteArrayOf(0, 0, 0, 4)
+        val error = assertThrows(TvException::class.java) { readAudioRate(full.inputStream()) }
+        assertTrue(error.message!!.contains("4 台"))
+    }
+
+    @Test
+    fun audioPeakAndVersion() {
+        assertEquals(0, pcmPeak(ByteArray(64)))
+        assertEquals(0, pcmPeak(ByteArray(0)))
+        // little-endian：1000、-3000
+        assertEquals(3000, pcmPeak(byteArrayOf(0xE8.toByte(), 0x03, 0x48, 0xF4.toByte())))
+        assertEquals(32768, pcmPeak(byteArrayOf(0x00, 0x80.toByte())))
+        assertEquals(2, audioVersionIn("    versionCode=2 minSdk=29"))
+        assertNull(audioVersionIn(""))
+    }
+
+    @Test
+    fun pcmChunksStayAligned() {
+        val data = ByteArray(1003) { (it % 251).toByte() }
+        // 每次只給幾個位元組，模擬網路把取樣點切開
+        val dribble = object : java.io.InputStream() {
+            var at = 0
+            override fun read() = throw UnsupportedOperationException()
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (at >= data.size) return -1
+                val count = minOf(len, 7, data.size - at)
+                data.copyInto(b, off, at, at + count)
+                at += count
+                return count
+            }
+        }
+        var out = ByteArray(0)
+        pumpPcm(dribble, { false }) { assertEquals(0, it.size % 4); out += it }
+        assertArrayEquals(data.copyOf(1000), out)
+    }
+
+    @Test
+    fun audioQueueDropsOldestToLimitDelay() {
+        val queue = AudioQueue(12)
+        for (n in 1..5) queue.put(ByteArray(4) { n.toByte() })
+        assertEquals(listOf(3, 4, 5), List(3) { queue.take(0)!!.first().toInt() })
+        assertNull(queue.take(10))
+        queue.put(ByteArray(40)) // 單一大段超過上限也不能整個消失
+        assertEquals(40, queue.take(0)!!.size)
     }
 }

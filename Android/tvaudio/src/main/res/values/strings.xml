@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">tv 聲音傳送</string>
+    <string name="sending">正在把電視聲音傳給遙控程式</string>
+    <string name="started">開始傳送聲音</string>
+    <string name="denied">沒有取得同意，聲音不會傳送</string>
+</resources>

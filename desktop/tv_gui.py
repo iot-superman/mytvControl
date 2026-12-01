@@ -8,22 +8,25 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
     QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow,
-    QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QStyledItemDelegate, QTabWidget, QVBoxLayout, QWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSpinBox, QStyledItemDelegate, QTabWidget, QVBoxLayout, QWidget,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "common"))  # 共用程式
 
 import app_icons
+import audio
 import macros
+from audio_player import AudioPlayer
 from discover import discover
 from remote_tv import NeedPairing, RemoteTV
 from setup_wizard import SetupWizard
 from tv import OPEN_TARGET, TV, Cancelled, TVError
+from video import VideoStream
 
 
 class Signals(QObject):
@@ -78,6 +81,25 @@ class ScreenView(QLabel):
         self._rescale()
         return True
 
+    def show_frame(self, width: int, height: int, rgb: bytes):
+        """即時影像的一格；沒有現成的 PNG，要儲存時才轉。"""
+        image = QImage(rgb, width, height, width * 3, QImage.Format_RGB888)
+        self.original, self.png = QPixmap.fromImage(image), b""  # fromImage 會複製資料
+        self._rescale()
+
+    @property
+    def has_image(self) -> bool:
+        return not self.original.isNull()
+
+    def png_bytes(self) -> bytes:
+        if self.png or not self.has_image:
+            return self.png
+        data = QByteArray()
+        buffer = QBuffer(data)
+        buffer.open(QBuffer.WriteOnly)
+        self.original.save(buffer, "PNG")
+        return bytes(data)
+
     def clear_image(self):
         self.original, self.png = QPixmap(), b""
         self.setText(self.placeholder)
@@ -115,6 +137,16 @@ class MainWindow(QMainWindow):
         self.adb_busy = False
         self.cancel: threading.Event | None = None  # 非 None 代表巨集執行中
         self.shot_busy = False
+        self.video = None  # 播放中的即時影像
+        self.video_relay: _VideoRelay | None = None
+        self.video_failed = False  # 即時影像失敗後，這次連線改用定時截圖
+        self.video_factory = VideoStream  # 測試時可替換
+        self.sound = None  # 接收中的電視聲音
+        self.sound_relay: _AudioRelay | None = None
+        self.player = None
+        self.sound_factory = audio.AudioStream  # 以下三個測試時可替換
+        self.player_factory = AudioPlayer
+        self.ask_install = self._ask_install
         self.pending_keys = 0
         self.tasks: set[Task] = set()
         self.discover = discover  # 測試時可換成假的搜尋函式
@@ -134,9 +166,14 @@ class MainWindow(QMainWindow):
         self.scan_pool.setMaxThreadCount(1)
         self.icon_pool = QThreadPool(self)  # 讀圖示較慢，另開避免卡住按鍵和截圖
         self.icon_pool.setMaxThreadCount(2)
+        self.sound_pool = QThreadPool(self)  # 安裝電視端小程式要一陣子
+        self.sound_pool.setMaxThreadCount(1)
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.grab)
+        self.soon_timer = QTimer(self)  # 按鍵後提早抓下一張
+        self.soon_timer.setSingleShot(True)
+        self.soon_timer.timeout.connect(self.refresh_soon)
 
         self._build_ui()
         self._bind_keys()
@@ -239,15 +276,24 @@ class MainWindow(QMainWindow):
         self.auto.setFocusPolicy(Qt.NoFocus)
         self.auto.toggled.connect(self._toggle_auto)
         # clicked 只有使用者親手點才會發出，程式自動關閉時不會改掉偏好
-        self.auto.clicked.connect(
-            lambda on: self.settings.setValue("auto_shot", "on" if on else "off"))
+        self.auto.clicked.connect(self._auto_clicked)
+        self.realtime = QCheckBox("即時影像")
+        self.realtime.setFocusPolicy(Qt.NoFocus)
+        self.realtime.setToolTip("連續播放電視畫面。關掉就改成每隔幾秒抓一張")
+        self.realtime.toggled.connect(lambda _on: self._sync_screen())
+        self.realtime.clicked.connect(self._realtime_clicked)
+        # 不記住勾選狀態：打開聲音可能需要在電視上按同意，要由使用者主動開啟
+        self.sound_box = QCheckBox("即時聲音")
+        self.sound_box.setFocusPolicy(Qt.NoFocus)
+        self.sound_box.setToolTip("在電腦播放電視聲音。第一次要在電視安裝小程式並按「允許」")
+        self.sound_box.toggled.connect(self._toggle_sound)
         self.interval = QDoubleSpinBox()
         self.interval.setRange(0.5, 60)
         self.interval.setValue(2)
         self.interval.setSuffix(" 秒")
         self.interval.valueChanged.connect(lambda _v: self._toggle_auto(self.auto.isChecked()))
         self.save_btn = self._button("儲存圖片…", self.save_image)
-        for w in (self.shot_btn, self.auto, self.interval):
+        for w in (self.shot_btn, self.auto, self.realtime, self.sound_box, self.interval):
             shot_row.addWidget(w)
         shot_row.addStretch()
         shot_row.addWidget(self.save_btn)
@@ -428,6 +474,9 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "video_factory") \
+                and hasattr(self, "realtime"):
+            self._sync_screen()  # 縮到最小時停止，看得到時再繼續
         # 切回視窗時重讀，才看得到手機改過的巨集
         if event.type() == QEvent.ActivationChange and self.isActiveWindow() and self.rows:
             focus = QApplication.focusWidget()
@@ -474,8 +523,10 @@ class MainWindow(QMainWindow):
     def _update_enabled(self):
         connected, running = self.tv is not None, self.cancel is not None
         self.remote.setEnabled(connected and not running)
-        self.shot_btn.setEnabled(connected)  # ADB 還沒連上時，按它可以重試
         self.auto.setEnabled(connected and self.adb is not None)
+        self.realtime.setEnabled(connected and self.adb is not None)
+        self.sound_box.setEnabled(connected and self.adb is not None)
+        self._update_screen_controls()
         for w in (self.open_btn, self.run_btn):
             w.setEnabled(connected and not running)
         for w in (self.apps_btn, self.insert_apps_btn):
@@ -489,7 +540,7 @@ class MainWindow(QMainWindow):
             row["record"].setEnabled(connected and not running)
         if self.recording is not None and not connected:
             self.toggle_record(self.recording)
-        self.save_btn.setEnabled(bool(self.screen.png))
+        self.save_btn.setEnabled(self.screen.has_image)
         self.connect_btn.setText("中斷" if connected else "連線")
         self.connect_btn.setEnabled(not running)
         self.host.setEnabled(not connected)
@@ -504,6 +555,8 @@ class MainWindow(QMainWindow):
             tv, self.tv = self.tv, None
             self.adb = None  # 不執行 adb disconnect，手機代理程式可能正在用同一條
             self.auto.setChecked(False)
+            self.sound_box.setChecked(False)
+            self._sync_screen()
             self.screen.clear_image()
             self._update_enabled()
             self.submit(tv.disconnect, lambda _: self.log("已中斷連線"))
@@ -521,6 +574,7 @@ class MainWindow(QMainWindow):
     def _connect(self, tv, may_pair: bool):
         def done(_):
             self.tv = tv
+            self.video_failed = False
             self.log("已連線")
             self._save_settings()
             self._update_enabled()
@@ -619,7 +673,7 @@ class MainWindow(QMainWindow):
             self.host.setText(device.ip if remote else device.address)
         self.screen.placeholder = ("尚無畫面（需電視開啟網路偵錯）\n點一下這裡可用鍵盤遙控" if remote
                                    else "尚無畫面\n連線後按「抓畫面」")
-        if not self.screen.png:
+        if not self.screen.has_image:
             self.screen.clear_image()
         self.package.lineEdit().setPlaceholderText(
             "App 套件名稱或網址（留空＝只送按鍵）" if remote else "App 套件名稱（留空＝只送按鍵）")
@@ -633,7 +687,8 @@ class MainWindow(QMainWindow):
         if self.tv or self.wizard is not None:
             return
         self.wizard = SetupWizard(self)
-        self.wizard.setWindowModality(Qt.WindowModal)
+        # 不用 WindowModal：macOS 會變成沒有標題列和關閉鈕的附著面板
+        self.wizard.setWindowModality(Qt.ApplicationModal)
         self.wizard.show()
 
     def wizard_finished(self, accepted: bool, host: str, mode: str, adb_address: str,
@@ -725,7 +780,12 @@ class MainWindow(QMainWindow):
         def finish(_):
             self.pending_keys -= 1
 
-        self.submit(lambda: tv.key(key), finish, finish)
+        def sent(result):
+            finish(result)
+            if self.auto.isChecked() and self.video is None:
+                self.soon_timer.start(300)
+
+        self.submit(lambda: tv.key(key), sent, finish)
         if self.recording is not None:
             steps = self.rows[self.recording]["steps"]
             steps.setText(f"{steps.text()} {key}".strip())
@@ -736,8 +796,16 @@ class MainWindow(QMainWindow):
             tv = self.tv
             self.submit(lambda: tv.text(value), lambda _: self.text_input.clear())
 
+    def refresh_soon(self):
+        if not self.auto.isChecked():
+            return
+        if self.shot_busy:  # 抓到一半才按的鍵，抓完要再補一張
+            self.soon_timer.start(200)
+        else:
+            self.grab()
+
     def grab(self):
-        if not self.tv or self.shot_busy:
+        if not self.tv or self.shot_busy or self.video is not None:
             return
         if self.adb is None:
             self.attach_adb()
@@ -747,11 +815,11 @@ class MainWindow(QMainWindow):
 
         def done(data):
             self.shot_busy = False
-            if tv is not self.tv:
+            if tv is not self.tv or self.video is not None:  # 即時影像已經接手
                 return
             if not self.screen.show_png(data):
                 self.log("⚠ 圖片無法解析")
-            self.save_btn.setEnabled(bool(self.screen.png))
+            self.save_btn.setEnabled(self.screen.has_image)
 
         def failed(_):
             self.shot_busy = False
@@ -760,26 +828,178 @@ class MainWindow(QMainWindow):
                 self.log("已停止自動更新")
             if self.adb is adb and adb is not self.tv:
                 self.adb = None  # 下次按「抓畫面」重新連 ADB
+                self.sound_box.setChecked(False)
+                self._sync_screen()
                 self._update_enabled()
 
         self.submit(adb.screenshot, done, failed, pool=self.shot_pool)
 
     def _start_screen(self):
-        """ADB 可用時先抓一張；使用者沒關掉的話就持續自動更新。"""
+        """ADB 可用時顯示畫面；使用者沒關掉的話就持續更新。"""
         if self.settings.value("auto_shot", "on") != "off":
             self.auto.setChecked(True)
-        self.grab()
+        self._sync_screen()
+        self.grab()  # 即時影像播放中會直接略過
 
     def _toggle_auto(self, on: bool):
-        if on and self.tv:
+        self._sync_screen()
+
+    def _auto_clicked(self, on: bool):
+        self.settings.setValue("auto_shot", "on" if on else "off")
+        if on:
+            self._retry_video()
+
+    def _realtime_clicked(self, on: bool):
+        self.settings.setValue("live_video", "on" if on else "off")
+        if on:
+            self._retry_video()
+        else:
+            self.grab()
+
+    def _retry_video(self):
+        self.video_failed = False
+        self._sync_screen()
+
+    # ---------- 即時影像 ----------
+    def _sync_screen(self):
+        """依目前狀態決定要播即時影像、定時截圖，或都不要。"""
+        live = self.tv is not None and self.auto.isChecked()
+        stream = (live and self.adb is not None and self.realtime.isChecked()
+                  and not self.video_failed and not self.isMinimized())
+        if stream and self.video is None:
+            self._start_video()
+        elif not stream:
+            self._stop_video()
+        if live and self.video is None and not self.isMinimized():
             self.refresh_timer.start(int(self.interval.value() * 1000))
         else:
             self.refresh_timer.stop()
+        self._update_screen_controls()
+
+    def _update_screen_controls(self):
+        playing = self.video is not None
+        # ADB 還沒連上時，按「抓畫面」可以重試
+        self.shot_btn.setEnabled(self.tv is not None and not playing)
+        self.interval.setEnabled(not playing)
+
+    def _start_video(self):
+        relay = _VideoRelay(self)
+        try:
+            video = self.video_factory(self.adb, relay.push_frame, relay.push_error)
+            self.video, self.video_relay = video, relay
+            video.start()
+        except Exception as e:
+            self.video_relay = relay
+            self._video_error(relay, str(e))
+
+    def _stop_video(self, wait: float = 0):
+        video, self.video = self.video, None
+        relay, self.video_relay = self.video_relay, None
+        if video is not None:
+            video.stop(wait)
+        if relay is not None:
+            relay.deleteLater()
+
+    def _video_frame(self, relay):
+        frame = relay.take_frame()
+        if relay is self.video_relay and frame:  # 舊串流晚到的畫面不要蓋掉
+            self.screen.show_frame(*frame)
+            self.save_btn.setEnabled(True)
+
+    def _video_error(self, relay, message: str):
+        if relay is not self.video_relay:
+            return
+        self.video_failed = True
+        self.log(f"⚠ 即時影像中斷：{message}（改用定時截圖，重新勾選「即時影像」可再試）")
+        self._sync_screen()
+        self.grab()
+
+    # ---------- 即時聲音 ----------
+    def _toggle_sound(self, on: bool):
+        if not on:
+            self._stop_sound()
+            return
+        adb = self.adb
+        if self.tv is None or adb is None:
+            self.sound_box.setChecked(False)
+            return
+        relay = self.sound_relay = _AudioRelay(self)  # 這一次嘗試的代號，取消後就作廢
+
+        def current() -> bool:
+            return relay is self.sound_relay and adb is self.adb
+
+        def failed(_):
+            if current():
+                self.sound_box.setChecked(False)
+
+        def listen(_=None):
+            if not current():
+                return
+            try:
+                self.sound = self.sound_factory(adb, relay.push_status, relay.push_start,
+                                                relay.push_data, relay.push_error)
+                self.sound.start()
+            except Exception as e:
+                self._sound_error(relay, str(e))
+
+        def checked(present):
+            if not current():
+                return
+            if present:
+                listen()
+            elif self.ask_install():
+                self.log("正在電視上安裝或更新「tv 聲音傳送」…（電視若跳出安裝確認，請按允許）")
+                self.submit(lambda: audio.install(adb), listen, failed, pool=self.sound_pool)
+            else:
+                self.log("沒有安裝，不開啟聲音")
+                self.sound_box.setChecked(False)
+
+        self.submit(lambda: audio.installed(adb), checked, failed, pool=self.sound_pool)
+
+    def _ask_install(self) -> bool:
+        answer = QMessageBox.question(
+            self, "需要在電視安裝或更新小程式",
+            "要在電腦聽到電視聲音，需要在電視安裝新版「tv 聲音傳送」（很小，只擷取正在播放的聲音，"
+            "不使用麥克風錄音，聲音只透過 ADB 傳給這台電腦）。\n\n"
+            "安裝或更新後，電視會詢問擷取同意（第一次還會問錄音權限）；正在聽的其他裝置會中斷。要繼續嗎？")
+        return answer == QMessageBox.Yes
+
+    def _stop_sound(self, wait: float = 0):
+        sound, self.sound = self.sound, None
+        relay, self.sound_relay = self.sound_relay, None
+        player, self.player = self.player, None
+        if sound is not None:
+            sound.stop(wait)
+        if player is not None:
+            player.close()
+        if relay is not None:
+            relay.deleteLater()
+
+    def _sound_started(self, relay, rate: int):
+        if relay is not self.sound_relay:
+            return
+        try:
+            self.player = self.player_factory(rate, self)
+        except Exception as e:
+            self._sound_error(relay, str(e))
+            return
+        self.log("開始播放電視聲音（和畫面分開傳送，可能不完全同步）")
+
+    def _sound_data(self, relay):
+        chunk = relay.take_data()
+        if relay is self.sound_relay and self.player is not None and chunk:
+            self.player.write(chunk)
+
+    def _sound_error(self, relay, message: str):
+        if relay is not self.sound_relay:
+            return
+        self.log(f"⚠ 即時聲音停止：{message}")
+        self.sound_box.setChecked(False)
 
     def save_image(self):
-        if not self.screen.png:
+        if not self.screen.has_image:
             return
-        data = self.screen.png
+        data = self.screen.png_bytes()  # 先取下這一格，選檔名時畫面還在動
         default = f"tv_{datetime.now():%Y%m%d_%H%M%S}.png"
         path, _ = QFileDialog.getSaveFileName(self, "儲存畫面", default, "PNG (*.png)")
         if not path:
@@ -972,6 +1192,7 @@ class MainWindow(QMainWindow):
         self.mode.setCurrentIndex(max(0, self.mode.findData(self.settings.value("mode", "remote"))))
         self._mode_changed()
         self.host.setText(self.settings.value("host", ""))
+        self.realtime.setChecked(self.settings.value("live_video", "on") != "off")
         self.package.setEditText(self.settings.value("package", ""))
         self.steps.setText(self.settings.value("steps", ""))
         self._refresh_presets()
@@ -986,6 +1207,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.refresh_timer.stop()
+        self.soon_timer.stop()
+        self._stop_video(wait=3)
+        self._stop_sound(wait=3)
+        self.sound_pool.clear()
+        self.sound_pool.waitForDone(3000)
         self.stop_macro()
         if self.recording is not None:
             self.toggle_record(self.recording)
@@ -1004,6 +1230,108 @@ class MainWindow(QMainWindow):
         self.wizard_pool.waitForDone(3000)
         self.icon_pool.waitForDone(3000)
         super().closeEvent(event)
+
+
+class _VideoRelay(QObject):
+    """把串流執行緒的畫面交給主執行緒；介面忙不過來時只留最新一格。"""
+
+    ready = Signal()
+    broke = Signal(str)
+
+    def __init__(self, window: MainWindow):
+        super().__init__(window)
+        self.window = window
+        self.lock = threading.Lock()
+        self.latest = None
+        self.ready.connect(self._on_ready, Qt.QueuedConnection)
+        self.broke.connect(self._on_broke, Qt.QueuedConnection)
+
+    def push_frame(self, width: int, height: int, rgb: bytes):
+        with self.lock:
+            waiting, self.latest = self.latest is not None, (width, height, rgb)
+        if not waiting:
+            self._emit(self.ready)
+
+    def push_error(self, message: str):
+        self._emit(self.broke, message)
+
+    @staticmethod
+    def _emit(signal, *args):
+        try:
+            signal.emit(*args)
+        except RuntimeError:  # 視窗已經關掉
+            pass
+
+    def take_frame(self):
+        with self.lock:
+            frame, self.latest = self.latest, None
+        return frame
+
+    @Slot()
+    def _on_ready(self):
+        self.window._video_frame(self)
+
+    @Slot(str)
+    def _on_broke(self, message: str):
+        self.window._video_error(self, message)
+
+
+class _AudioRelay(QObject):
+    """把聲音執行緒的資料交給主執行緒。"""
+
+    status = Signal(str)
+    started = Signal(int)
+    ready = Signal()
+    broke = Signal(str)
+
+    def __init__(self, window: MainWindow):
+        super().__init__(window)
+        self.window = window
+        self.lock = threading.Lock()
+        self.pending = bytearray()
+        self.status.connect(self._on_status, Qt.QueuedConnection)
+        self.started.connect(self._on_started, Qt.QueuedConnection)
+        self.ready.connect(self._on_ready, Qt.QueuedConnection)
+        self.broke.connect(self._on_broke, Qt.QueuedConnection)
+
+    def push_status(self, message: str):
+        _VideoRelay._emit(self.status, message)
+
+    def push_start(self, rate: int):
+        _VideoRelay._emit(self.started, rate)
+
+    def push_data(self, chunk: bytes):
+        with self.lock:
+            waiting = bool(self.pending)
+            self.pending += chunk
+            del self.pending[:-192000 or None]  # 介面卡住時最多留 1 秒
+        if not waiting:
+            _VideoRelay._emit(self.ready)
+
+    def push_error(self, message: str):
+        _VideoRelay._emit(self.broke, message)
+
+    def take_data(self) -> bytes:
+        with self.lock:
+            chunk, self.pending = bytes(self.pending), bytearray()
+        return chunk
+
+    @Slot(str)
+    def _on_status(self, message: str):
+        if self is self.window.sound_relay:
+            self.window.log(message)
+
+    @Slot(int)
+    def _on_started(self, rate: int):
+        self.window._sound_started(self, rate)
+
+    @Slot()
+    def _on_ready(self):
+        self.window._sound_data(self)
+
+    @Slot(str)
+    def _on_broke(self, message: str):
+        self.window._sound_error(self, message)
 
 
 class _Relay(QObject):
@@ -1048,6 +1376,11 @@ def self_check() -> int:
         raise RuntimeError('缺少 pyaxmlparser 資料檔')
     from androidtvremote2 import AndroidTVRemote  # noqa: F401
     from zeroconf import Zeroconf  # noqa: F401
+
+    from video import H264Decoder
+
+    H264Decoder()  # 即時影像的解碼元件
+    from PySide6.QtMultimedia import QAudioSink  # noqa: F401
 
     window.close()
     return 0

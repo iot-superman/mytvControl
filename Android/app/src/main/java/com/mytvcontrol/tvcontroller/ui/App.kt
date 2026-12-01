@@ -64,6 +64,8 @@ private fun ConnectionBar(model: AppViewModel) {
         model.link == Link.Connecting -> "🟡 連線中…"
         else -> "⚪ 未連線"
     }
+    // 一打開（或斷線回到這裡）就自動找電視
+    LaunchedEffect(model.link == Link.Disconnected) { model.autoSearch() }
     // 「已連線」和狀態重複，不用再顯示一次
     val note = model.message.takeIf { it.isNotEmpty() && it != "已連線" }
     if (model.link == Link.Connected) {
@@ -89,18 +91,52 @@ private fun ConnectionBar(model: AppViewModel) {
             TextButton(onClick = { model.openWizard() }) { Text("🧭 設定精靈") }
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = model.host, onValueChange = model::hostChanged,
-                enabled = model.link == Link.Disconnected, singleLine = true,
-                label = { Text("電視 IP") }, modifier = Modifier.weight(1f),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-            )
-            Button(onClick = { if (model.link == Link.Disconnected) model.connect() else model.disconnect() }) {
-                Text(if (model.link == Link.Connecting) "取消" else "連線")
+            HostField(model, Modifier.weight(1f))
+            OutlinedButton(onClick = { model.search() },
+                enabled = model.link == Link.Disconnected && !model.scanning) {
+                Text(if (model.scanning) "搜尋中…" else "🔍 搜尋")
             }
+        }
+        Button(onClick = { if (model.link == Link.Disconnected) model.connect() else model.disconnect() },
+            modifier = Modifier.fillMaxWidth()) {
+            Text(if (model.link == Link.Connecting) "取消" else "連線")
         }
         Text(if (note == null) status else "$status　$note",
             style = MaterialTheme.typography.bodySmall, maxLines = 2,
             modifier = Modifier.padding(top = 4.dp))
+    }
+}
+
+/** 電視 IP：可以自己打，也可以按 ▼ 從搜尋結果選。 */
+@Composable
+private fun HostField(model: AppViewModel, modifier: Modifier) {
+    var open by remember { mutableStateOf(false) }
+    val idle = model.link == Link.Disconnected
+    val name = model.found.firstOrNull { it.ip == model.host }?.name
+    Box(modifier) {
+        OutlinedTextField(
+            value = model.host, onValueChange = model::chooseHost,
+            enabled = idle, singleLine = true,
+            label = { Text(if (name == null) "電視 IP" else "電視 IP・$name", maxLines = 1,
+                overflow = TextOverflow.Ellipsis) },
+            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            trailingIcon = {
+                IconButton(onClick = { open = true }, enabled = idle,
+                    modifier = Modifier.semantics { contentDescription = "找到的電視" }) { Text("▼") }
+            },
+        )
+        DropdownMenu(expanded = open && idle, onDismissRequest = { open = false }) {
+            if (model.found.isEmpty()) {
+                DropdownMenuItem(enabled = false, onClick = {},
+                    text = { Text(if (model.scanning) "搜尋中…" else "沒找到電視") })
+            }
+            for (tv in model.found) {
+                DropdownMenuItem(
+                    onClick = { open = false; model.chooseHost(tv.ip) },
+                    text = { Text("${tv.ip}　${tv.name}") },
+                )
+            }
+        }
     }
 }

@@ -50,7 +50,7 @@ private val KEY_ROWS = listOf(
 
 @Composable
 fun RemoteScreen(model: AppViewModel) {
-    KeepScreenOn(model.live && model.link == Link.Connected)
+    KeepScreenOn((model.live || model.soundOn) && model.link == Link.Connected) // 螢幕鎖定後聲音會停
     // 用螢幕方向判斷，不用可用高度：鍵盤彈出時版面才不會整個切換、害輸入框失去焦點
     if (LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE) {
         Row(Modifier.fillMaxSize()) {
@@ -146,7 +146,10 @@ private fun ScreenPanel(model: AppViewModel, modifier: Modifier, fitHeight: Bool
                     modifier = Modifier.background(Color.Black.copy(alpha = .7f)).padding(12.dp))
             }
         }
-        if (!typing) ScreenToolbar(model)
+        if (!typing) {
+            ScreenToolbar(model)
+            SoundRow(model)
+        }
     }
     if (fullscreen && (model.streaming || model.screen != null)) FullScreen(model) { fullscreen = false }
 }
@@ -169,6 +172,31 @@ private fun ScreenToolbar(model: AppViewModel) {
         Text("自動", fontSize = 14.sp, modifier = Modifier.padding(end = 6.dp))
         Switch(checked = model.live, onCheckedChange = model::userSetLive, enabled = connected,
             modifier = Modifier.semantics { contentDescription = "自動更新" })
+    }
+}
+
+/** 即時聲音開關和目前狀態。 */
+@Composable
+private fun SoundRow(model: AppViewModel) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("🔊 即時聲音", fontSize = 14.sp, maxLines = 1)
+        Text(model.soundMessage, Modifier.weight(1f).padding(horizontal = 8.dp),
+            fontSize = 12.sp, lineHeight = 15.sp, color = Color.Gray, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Switch(checked = model.soundOn, onCheckedChange = model::setSound,
+            enabled = model.link == Link.Connected,
+            modifier = Modifier.semantics { contentDescription = "即時聲音" })
+    }
+    if (model.askSoundInstall) {
+        AlertDialog(
+            onDismissRequest = { model.confirmSoundInstall(false) },
+            title = { Text("需要在電視安裝或更新小程式") },
+            text = {
+                Text("要在手機聽到電視聲音，需要在電視安裝新版「tv 聲音傳送」。它只擷取正在播放的聲音，" +
+                    "不使用麥克風，聲音只透過 ADB 傳給遙控器。\n\n安裝或更新後，電視會詢問擷取同意（第一次還會問錄音權限）；正在聽的其他裝置會中斷。")
+            },
+            confirmButton = { TextButton(onClick = { model.confirmSoundInstall(true) }) { Text("安裝") } },
+            dismissButton = { TextButton(onClick = { model.confirmSoundInstall(false) }) { Text("取消") } },
+        )
     }
 }
 

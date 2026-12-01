@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 電視主畫面用的橫幅：深藍底加一個喇叭 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#1E3A5F" android:pathData="M0,0h320v180h-320z" />
+    <path android:fillColor="#FFFFFF" android:pathData="M105,72h24l30,-24v84l-30,-24h-24z" />
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="8" android:fillColor="#00000000"
+        android:pathData="M176,68q18,22 0,44 M194,54q32,36 0,72" />
+</vector>

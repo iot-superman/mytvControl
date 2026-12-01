@@ -16,7 +16,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # 電視端的聲音傳送小程式，會包進桌面版
+  tvaudio:
+    name: tvaudio
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+      - name: Build TV audio sender
+        working-directory: Android
+        run: ./gradlew :tvaudio:assembleDebug :tvaudio:lintDebug --console=plain
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tvaudio-apk
+          path: Android/tvaudio/build/outputs/apk/debug/tvaudio-debug.apk
+          if-no-files-found: error
+
   build:
+    needs: tvaudio
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -32,6 +54,10 @@ jobs:
       APP_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v1.0.{0}', github.run_number) }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tvaudio-apk
+          path: Android/tvaudio/build/outputs/apk/debug
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"

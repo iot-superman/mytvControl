@@ -41,6 +41,35 @@ class AdbScreen(host: String, keyDir: File, port: Int = 5555) : AutoCloseable, A
         dadb.open("exec:screenrecord --output-format=h264 --size ${width}x$height --bit-rate $bitRate --time-limit 180 -")
     }
 
+    // ---------- 即時聲音 ----------
+    private fun audioDump(): String = shell("dumpsys package $AUDIO_PACKAGE | grep versionCode= || true")
+
+    /** 電視上小程式的版本；沒安裝回傳 null。 */
+    fun audioVersion(): Int? = audioVersionIn(audioDump())
+
+    /** 電視上有沒有夠新的小程式。 */
+    fun audioInstalled(): Boolean = audioUpToDate(audioDump())
+
+    /** 把隨附的小程式裝到電視上。 */
+    fun installAudio(apk: File) {
+        val sdk = shell("getprop ro.build.version.sdk").trim().toIntOrNull()
+        if (sdk != null && sdk < 29) throw TvException("即時聲音需要 Android 10 以上的電視")
+        try {
+            guard { dadb.install(apk, "-r") }
+        } catch (e: TvException) {
+            if ("INSTALL_FAILED_UPDATE_INCOMPATIBLE" !in e.message.orEmpty()) throw e
+            throw TvException("電視上的舊版簽章不同，請先在電視的應用程式設定解除安裝「tv 聲音傳送」")
+        }
+    }
+
+    /** 打開小程式，讓使用者在電視上同意傳送聲音。 */
+    fun startAudioSender() {
+        shell("am start -n $AUDIO_PACKAGE/.MainActivity")
+    }
+
+    /** 電視端沒在傳送時，這裡或第一次讀取會失敗。 */
+    fun openAudio(): AdbStream = dadb.open(AUDIO_SOCKET)
+
     override fun apkPaths(packageName: String): List<String> {
         if (!PACKAGE_NAME.matches(packageName)) throw TvException("App 套件名稱格式錯誤")
         return shell("pm path $packageName").lines()

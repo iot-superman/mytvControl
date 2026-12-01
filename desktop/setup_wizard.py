@@ -1,15 +1,17 @@
-"""首次使用的設定精靈：找電視 → 配對 → 開啟網路偵錯 → 確認畫面功能。"""
+"""首次使用的設定精靈：找電視 → 配對 → 開啟網路偵錯 → 確認畫面功能 → 電視聲音。"""
 from __future__ import annotations
 
 import sys
+import threading
 
-from PySide6.QtCore import Qt, QThreadPool, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import Qt, QThreadPool, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget, QWizard, QWizardPage,
 )
 
+import audio
 from discover import ADB_PORT, port_open
 from remote_tv import NeedPairing
 from tv import TVError, find_adb, parse_host, save_adb_path
@@ -181,10 +183,15 @@ class PairPage(Page):
         self.box.addLayout(row)
         self.status = status_label()
         self.box.addWidget(self.status)
-        self.skip = QCheckBox("略過配對（只使用 ADB 模式，需完成下一步）")
-        self.skip.toggled.connect(lambda _v: self.completeChanged.emit())
-        self.box.addWidget(self.skip)
+        self.skip = QPushButton("略過配對 ▶")
+        self.skip.setAutoDefault(False)  # 按 Enter 不能誤觸
+        self.skip.clicked.connect(lambda _c=False: self.skip_pairing())
+        self.box.addSpacing(12)
+        self.box.addWidget(self.skip, 0, Qt.AlignLeft)
+        self.box.addWidget(label("不配對就只能用 ADB 模式，下一步要開啟網路偵錯。", "color:gray;"))
         self.box.addStretch()
+        self.skipped = False
+        self.attempt = 0  # 取消後才回來的配對結果一律丟掉
         self.pairing = None  # 等待輸入配對碼中的連線
         self.paired_host = None
         self.busy = False
@@ -206,6 +213,7 @@ class PairPage(Page):
         self.code.setEnabled(False)
         self.confirm.setEnabled(False)
         self.start_button.setEnabled(True)
+        self.skip.setEnabled(True)
         self.completeChanged.emit()
 
     def _code_changed(self, text):
@@ -215,7 +223,16 @@ class PairPage(Page):
         ready = len(upper) == 6 and all(c in "0123456789ABCDEF" for c in upper)
         self.confirm.setEnabled(ready and self.pairing is not None and not self.busy)
 
+    def skip_pairing(self):
+        self.cancel()
+        self._reset()
+        self.skipped = True
+        self.completeChanged.emit()
+        show_status(self.status, "wait", "已略過配對。要配對的話，再按「開始配對」。")
+        self.owner.next()
+
     def cancel(self):
+        self.attempt += 1
         tv, self.pairing = self.pairing, None
         if tv is not None:
             self.owner.window.submit(tv.disconnect)
@@ -231,6 +248,7 @@ class PairPage(Page):
         self.owner.window.submit(tv.disconnect)  # 精靈結束後由主視窗重新連線
         self._reset()
         self.start_button.setEnabled(False)
+        self.skip.setEnabled(False)  # 配對好了就沒有略過的必要
         show_status(self.status, "ok", "配對完成！按「下一步」。")
 
     def start(self):
@@ -245,6 +263,7 @@ class PairPage(Page):
         self.busy = True
         self.start_button.setEnabled(False)
         show_status(self.status, "wait", "連線到電視…")
+        attempt = self.attempt
 
         def need_pairing(error):
             if not isinstance(error, NeedPairing):
@@ -258,10 +277,21 @@ class PairPage(Page):
                 self.code.setFocus()
                 show_status(self.status, "wait", "請看電視畫面，輸入上面顯示的 6 碼配對碼。")
 
-            self.owner.run(tv.start_pairing, waiting, self._fail, cleanup=tv)
+            self._run(attempt, tv, tv.start_pairing, waiting, self._fail)
 
         # 先直接連線：以前配對過就不用再輸入
-        self.owner.run(tv.connect, lambda _: self._success(tv), need_pairing, cleanup=tv)
+        self._run(attempt, tv, tv.connect, lambda _: self._success(tv), need_pairing)
+
+    def _run(self, attempt: int, tv, work, on_done, on_fail):
+        def guard(callback):
+            def inner(value):
+                if attempt != self.attempt:  # 已經略過、返回或重新開始
+                    self.owner.window.submit(tv.disconnect)
+                    return
+                callback(value)
+            return inner
+
+        self.owner.run(work, guard(on_done), guard(on_fail), cleanup=tv)
 
     def submit_code(self):
         tv = self.pairing
@@ -276,10 +306,10 @@ class PairPage(Page):
             tv.finish_pairing(code)
             tv.connect()
 
-        self.owner.run(pair, lambda _: self._success(tv), self._fail, cleanup=tv)
+        self._run(self.attempt, tv, pair, lambda _: self._success(tv), self._fail)
 
     def isComplete(self):
-        return self.paired_host is not None or self.skip.isChecked()
+        return self.paired_host is not None or self.skipped
 
 
 class DebugPage(Page):
@@ -408,6 +438,141 @@ class AdbPage(Page):
         self.owner.run(work, done, failed)
 
 
+class SoundPage(Page):
+    """安裝（或更新）電視端的聲音傳送小程式，並確認收得到聲音。整步都可以略過。"""
+
+    hint = Signal(object, str)  # 背景執行緒回報進度
+
+    def __init__(self, wizard):
+        super().__init__(wizard, "步驟 5：電視聲音（選用）",
+                         "想在電腦聽電視聲音才需要。電視要 Android 10 以上，並完成上一步。")
+        self.box.addWidget(label(
+            "會在電視安裝「tv 聲音傳送」（很小）。它只擷取正在播放的聲音，不使用麥克風，"
+            "聲音只透過 ADB 傳出。\n測試時要在電視上用遙控器按「允許」；正在播放的節目請保持有聲音。"))
+        row = QHBoxLayout()
+        self.check = QPushButton("🔄 檢查電視")
+        self.check.clicked.connect(lambda _c=False: self.run_check())
+        self.install = QPushButton("⬇ 安裝到電視")
+        self.install.clicked.connect(lambda _c=False: self.run_install())
+        self.test = QPushButton("🔊 測試聲音")
+        self.test.clicked.connect(lambda _c=False: self.run_test())
+        for button in (self.check, self.install, self.test):
+            row.addWidget(button)
+        row.addStretch()
+        self.box.addLayout(row)
+        self.status = status_label()
+        self.box.addWidget(self.status)
+        self.box.addStretch()
+        self.hint.connect(self._hint, Qt.QueuedConnection)
+        self.host_shown = None
+        self.verified_host = None
+        self.cancel_event: threading.Event | None = None  # 非 None 代表有工作在跑
+        self.version: int | None = None
+        self._buttons(None)
+
+    def initializePage(self):
+        host = self.owner.host()
+        if self.host_shown != host:
+            self.host_shown, self.verified_host = host, None
+            self.status.clear()
+            self._buttons(None)
+        # 上一步確認過 ADB 才自動檢查，免得一翻到這頁電視就跳授權視窗
+        if self.verified_host is None and self.owner.adb.verified_host == host:
+            self.run_check()
+
+    def cleanupPage(self):  # 按「上一步」
+        self.cancel()
+
+    def cancel(self):
+        event, self.cancel_event = self.cancel_event, None
+        if event is not None:
+            event.set()
+            self.status.clear()
+            self._buttons(None)
+
+    def _buttons(self, version, busy: bool = False):
+        """version：None 代表不知道或沒安裝。"""
+        ready = version is not None and version >= audio.REQUIRED_VERSION
+        self.check.setEnabled(not busy)
+        self.install.setText("⬆ 更新電視上的版本" if version and not ready else "⬇ 安裝到電視")
+        self.install.setEnabled(not busy and not ready)
+        self.test.setEnabled(not busy and ready)
+        self.version = version
+
+    def _start(self, message: str, work, on_done):
+        """在背景連上 ADB 後做一件事；取消或換電視後的結果一律丟掉。"""
+        if self.cancel_event is not None:
+            return
+        try:
+            tv = self.owner.window.backends["adb"](self.owner.adb.adb_address())
+        except TVError as e:
+            show_status(self.status, "bad", str(e))
+            return
+        event = self.cancel_event = threading.Event()
+        version = self.version
+        self._buttons(version, busy=True)
+        show_status(self.status, "wait", message)
+
+        def job():
+            tv.connect()
+            return work(tv, event)
+
+        def done(result):
+            if event is self.cancel_event:
+                self.cancel_event = None
+                on_done(result)
+
+        def failed(error):
+            if event is self.cancel_event:
+                self.cancel_event = None
+                self._buttons(version)
+                show_status(self.status, "bad", str(error))
+
+        self.owner.run(job, done, failed)
+
+    def run_check(self):
+        def done(version):
+            self._buttons(version)
+            if version is None:
+                show_status(self.status, "wait", "電視上還沒安裝。按「安裝到電視」。")
+            elif version < audio.REQUIRED_VERSION:
+                show_status(self.status, "wait", "電視上是舊版。按「更新」，更新後要重新同意。")
+            else:
+                show_status(self.status, "ok", "電視上已安裝最新版。按「測試聲音」。")
+
+        self._start("檢查電視…（跳出「允許偵錯」時請按允許）",
+                    lambda tv, _e: audio.installed_version(tv), done)
+
+    def run_install(self):
+        def done(_):
+            self._buttons(audio.REQUIRED_VERSION)
+            show_status(self.status, "ok", "安裝完成。按「測試聲音」。")
+
+        self._start("安裝中…（電視若跳出安裝確認，請按允許）",
+                    lambda tv, _e: audio.install(tv), done)
+
+    def run_test(self):
+        host, factory = self.owner.host(), self.owner.window.sound_factory
+
+        def done(peak):
+            self._buttons(audio.REQUIRED_VERSION)
+            self.verified_host = host
+            if peak:
+                show_status(self.status, "ok", "成功收到電視聲音！在主畫面勾「即時聲音」就能聽。")
+            else:
+                show_status(self.status, "bad",
+                            "連線正常，但收到的是靜音。請確認節目正在出聲；"
+                            "有些 App 不允許聲音被擷取。")
+
+        self._start("開啟聲音中…",
+                    lambda tv, event: audio.probe(
+                        tv, lambda text: self.hint.emit(event, text), event, factory), done)
+
+    def _hint(self, event, text: str):
+        if event is self.cancel_event:
+            show_status(self.status, "wait", text)
+
+
 class DonePage(Page):
     def __init__(self, wizard):
         super().__init__(wizard, "設定完成", "按「完成」後會自動連線到電視。")
@@ -423,6 +588,7 @@ class DonePage(Page):
             f"電視 IP：{w.host()}",
             f"遙控按鍵配對：{'✅ 已完成' if paired else '— 已略過'}",
             f"電視畫面（ADB）：{'✅ 已確認' if screen else '— 尚未確認，之後可重開精靈設定'}",
+            f"電視聲音：{'✅ 已確認' if w.sound.verified_host == w.host() else '— 已略過'}",
             "", "之後可隨時按主畫面的「🧭 設定精靈」重新設定。")))
 
 
@@ -435,7 +601,12 @@ class SetupWizard(QWizard):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.setWindowTitle("設定精靈")
+        # 要有標題列和關閉鈕，隨時關得掉
+        self.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint
+                            | Qt.WindowCloseButtonHint)
         self.setWizardStyle(QWizard.ModernStyle)
+        self.setOption(QWizard.NoCancelButton, False)  # macOS 預設會把「稍後再說」藏起來
+        QShortcut(QKeySequence.Close, self).activated.connect(self.reject)  # ⌘W / Ctrl+W
         self.setMinimumSize(640, 680)
         for button, text in ((QWizard.NextButton, "下一步 ▶"), (QWizard.BackButton, "◀ 上一步"),
                              (QWizard.FinishButton, "完成"), (QWizard.CancelButton, "稍後再說")):
@@ -443,10 +614,16 @@ class SetupWizard(QWizard):
         self.find = FindPage(self)
         self.pair = PairPage(self)
         self.adb = AdbPage(self)
+        self.sound = SoundPage(self)
         for page in (WelcomePage(self), self.find, self.pair, DebugPage(self),
-                     self.adb, DonePage(self)):
+                     self.adb, self.sound, DonePage(self)):
             self.addPage(page)
         self.finished.connect(self._finished)
+        self.currentIdChanged.connect(self._page_changed)
+
+    def _page_changed(self, _id):
+        if self.currentPage() is not self.sound:
+            self.sound.cancel()
 
     def host(self) -> str:
         return self.find.host.text().strip().partition(":")[0]
@@ -467,6 +644,7 @@ class SetupWizard(QWizard):
     def _finished(self, result):
         self.closed = True
         self.pair.cancel()
+        self.sound.cancel()
         paired = self.pair.paired_host is not None
         screen = self.adb.verified_host == self.host()
         adb_address = self.adb.adb_address()
